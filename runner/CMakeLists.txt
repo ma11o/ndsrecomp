@@ -536,7 +536,20 @@ add_library(nds_armv4t STATIC ${NDS_ARM_RECOMP_SOURCES})
 target_include_directories(nds_armv4t PUBLIC
     ${NDS_ARM_RECOMP_INCLUDE_DIRS})
 
-add_executable(nds_runner
+# Android: SDLActivity loads libmain.so and calls SDL_main, so the runner is
+# a shared library there (src/android_main.cpp is the entry; main() itself
+# is renamed below). Everywhere else it stays an executable.
+if(ANDROID)
+    macro(nds_add_runner name)
+        add_library(${name} SHARED ${ARGN})
+    endmacro()
+else()
+    macro(nds_add_runner name)
+        add_executable(${name} ${ARGN})
+    endmacro()
+endif()
+
+nds_add_runner(nds_runner
     src/runtime_arm.cpp
     src/mod_hooks.cpp
     "${MOD_HOOK_BUILTIN_REGISTRY}"
@@ -612,6 +625,17 @@ add_executable(nds_runner
     vendor/melonds/net/Net_Slirp.cpp)
 set_target_properties(nds_runner PROPERTIES ENABLE_EXPORTS ON)
 ndsrecomp_limit_link(nds_runner)
+if(ANDROID)
+    set_target_properties(nds_runner PROPERTIES OUTPUT_NAME main)
+    set_source_files_properties(src/main.cpp PROPERTIES
+        COMPILE_DEFINITIONS "main=nds_runner_main")
+    if(NOT NDS_SDL_BACKEND STREQUAL "NONE")
+        target_sources(nds_runner PRIVATE src/android_main.cpp)
+    endif()
+    target_link_libraries(nds_runner PRIVATE log android)
+    # 16 KiB page alignment (required by newer Android devices).
+    target_link_options(nds_runner PRIVATE "-Wl,-z,max-page-size=16384")
+endif()
 if(NOT NDS_PGO_MODE STREQUAL "OFF")
     if(MSVC)
         message(FATAL_ERROR "NDS_PGO_MODE currently supports GCC/MinGW only")
@@ -864,8 +888,18 @@ endif()
 
 # SDL is a host-only presentation layer. SDL3 is the default runtime frontend;
 # SDL2 and a no-frontend headless build are explicit compatibility choices.
+set(NDS_SDL3_SOURCE_DIR "" CACHE PATH
+    "Optional SDL3 source tree built in-tree (Android). Empty uses find_package.")
+if(NDS_SDL_BACKEND STREQUAL "SDL3" AND NDS_SDL3_SOURCE_DIR)
+    set(SDL_SHARED ON CACHE BOOL "" FORCE)
+    set(SDL_STATIC OFF CACHE BOOL "" FORCE)
+    set(SDL_TEST_LIBRARY OFF CACHE BOOL "" FORCE)
+    add_subdirectory("${NDS_SDL3_SOURCE_DIR}" SDL3 EXCLUDE_FROM_ALL)
+endif()
 if(NDS_SDL_BACKEND STREQUAL "SDL3")
-    find_package(SDL3 CONFIG REQUIRED)
+    if(NOT TARGET SDL3::SDL3)
+        find_package(SDL3 CONFIG REQUIRED)
+    endif()
     if(NOT TARGET SDL3::SDL3)
         message(FATAL_ERROR "NDS_SDL_BACKEND=SDL3 requires target SDL3::SDL3")
     endif()
