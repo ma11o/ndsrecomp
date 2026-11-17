@@ -3399,7 +3399,14 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
                 const bool was_open = runtime_menu_open();
                 const auto button = static_cast<SDL_GameControllerButton>(
                     sdl_controller_button(event));
-                if (runtime_menu_controller_input(button, &menu_input) &&
+                // Start alone is the DS Start button (games need it); the
+                // settings menu opens with Select held + Start. Inside the
+                // menu Start still closes it.
+                const bool select_held = (controller_pressed & (1u << 2)) != 0;
+                const bool start_is_ds = !was_open &&
+                    button == SDL_CONTROLLER_BUTTON_START && !select_held;
+                if (!start_is_ds &&
+                    runtime_menu_controller_input(button, &menu_input) &&
                     runtime_ui &&
                     recomp_runtime_ui_handle_input(
                         runtime_ui, menu_input,
