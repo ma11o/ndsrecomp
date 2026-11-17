@@ -8,7 +8,9 @@
 // wrapper that tests `armed` before anything else, a sorted per-bank hook
 // table, exclusion from leaf inlining, dispatch/direct-call sites still
 // naming the public symbol, and a manifest that fails closed on an address
-// nothing emits).
+// nothing emits). The same holds for a content-validated bank
+// (--validate-live-bytes): its dispatch rows keep their validation record
+// and still name the public wrapper.
 //
 // A two-function corpus (a caller that BLs a tiny two-instruction leaf) is
 // enough: with the pass on and neither function hooked, the callee is
@@ -200,13 +202,10 @@ int main(int argc, char** argv) {
     //    callee is a 2-instruction `mov r0,#1; bx lr` leaf), so the later
     //    "0 eligible" observations mean the exclusion fired, not that
     //    nothing was ever a candidate. This corpus never reaches actual
-    //    call-site EXPANSION regardless of --hook-seams: that only fires for
-    //    a live bank whose calls go through the dispatcher rather than a
-    //    direct C call (arm_codegen.cpp's `have_name` check), and
-    //    --hook-seams rejects --validate-live-bytes outright (see the
-    //    rejected-combinations checks below) -- so a hookable function's
-    //    callee never reaches the codegen path that would inline it, by
-    //    construction, not by an exclusion this corpus can observe directly.
+    //    call-site EXPANSION in a static bank: that only fires for a live
+    //    bank whose calls go through the dispatcher rather than a direct C
+    //    call (arm_codegen.cpp's `have_name` check). The validated cases
+    //    further down cover that path.
     unsigned total_functions = 0u;
     {
         const auto out = work / "baseline";
@@ -351,16 +350,105 @@ int main(int argc, char** argv) {
                  "not silently seam nothing");
     }
 
-    // ── Rejected combinations.
+    // ── Validated (live) bank, no hooks: pins that in this mode the callee
+    //    is still an inlining candidate, so the manifest case below proves
+    //    the exclusion rather than an absent pass.
     {
-        const auto out = work / "reject_live_bytes";
+        const auto out = work / "live_baseline";
+        const auto r = recompile(recompile_bin, bin_path, config_path, out,
+                                 bank, "--shards 1 --validate-live-bytes",
+                                 work / "live_baseline.log");
+        if (r.exit_code != 0) fail("--validate-live-bytes baseline failed");
+        if (r.stdout_text.find("inline leaves: 1 eligible") ==
+            std::string::npos)
+            fail("--validate-live-bytes baseline: callee is not leaf-"
+                 "inlining eligible; the live exclusion check is meaningless");
+    }
+
+    // ── --hook-seams all on a content-validated bank: wrappers and the hook
+    //    table are emitted as for a static bank, and every dispatch row keeps
+    //    its validation record while naming the public wrapper (never the
+    //    private __lle body), so a seam is only reachable once the live bytes
+    //    matched this bank.
+    {
+        const auto out = work / "live_hook_all";
         const auto r = recompile(recompile_bin, bin_path, config_path, out,
                                  bank,
                                  "--shards 1 --hook-seams all "
                                  "--validate-live-bytes",
-                                 work / "reject_live_bytes.log");
+                                 work / "live_hook_all.log");
+        if (r.exit_code != 0)
+            fail("--hook-seams all with --validate-live-bytes failed");
+        compile_dirs.push_back(out);
+        if (r.stdout_text.find("inline leaves: 0 eligible") ==
+            std::string::npos)
+            fail("live --hook-seams all: a hookable function is still "
+                 "eligible for leaf inlining");
+        const std::string body = read_file(out / (bank + ".c"));
+        if (count_occurrences(body, "__lle(void) {") != total_functions)
+            fail("live --hook-seams all: expected " +
+                 std::to_string(total_functions) + " __lle bodies");
+        if (count_occurrences(body, "runtime_hook_enter(&g_hook_") !=
+            total_functions)
+            fail("live --hook-seams all: expected " +
+                 std::to_string(total_functions) + " wrapper call sites");
+        const std::string dispatch = read_file(
+            out / (bank + "_dispatch.c"));
+        if (dispatch.find("__lle") != std::string::npos)
+            fail("live --hook-seams all: dispatch table referenced a private "
+                 "__lle symbol");
+        for (const char* fn : {"_caller", "_callee"}) {
+            const std::string row_prefix = bank + fn + ", &g_validation_";
+            if (dispatch.find(row_prefix) == std::string::npos)
+                fail(std::string("live --hook-seams all: no validated "
+                                 "dispatch row naming the public ") +
+                     bank + fn);
+        }
+        const std::string hooks = read_file(out / (bank + "_hooks.c"));
+        if (count_occurrences(hooks, "&g_hook_") != total_functions)
+            fail("live --hook-seams all: expected " +
+                 std::to_string(total_functions) +
+                 " rows in the hook table");
+    }
+
+    // ── --hook-seams manifest on a validated bank, hooking only the callee:
+    //    the caller stays unwrapped and does not expand the callee inline,
+    //    although the live baseline proved it eligible.
+    {
+        const auto manifest_path = work / "hooks.toml";
+        const auto out = work / "live_hook_manifest";
+        const auto r = recompile(recompile_bin, bin_path, config_path, out,
+                                 bank,
+                                 "--shards 1 --validate-live-bytes "
+                                 "--hook-seams manifest --hook-manifest \"" +
+                                 manifest_path.string() + "\"",
+                                 work / "live_hook_manifest.log");
+        if (r.exit_code != 0)
+            fail("live --hook-seams manifest recompile failed");
+        compile_dirs.push_back(out);
+        if (r.stdout_text.find("inline leaves: 0 eligible") ==
+            std::string::npos)
+            fail("live --hook-seams manifest: the hooked callee is still "
+                 "eligible for leaf inlining");
+        const std::string body = read_file(out / (bank + ".c"));
+        if (count_occurrences(body, "__lle(void) {") != 1u)
+            fail("live --hook-seams manifest: expected exactly 1 __lle body");
+        if (body.find(bank + "_caller__lle") != std::string::npos)
+            fail("live --hook-seams manifest: the un-hooked caller must not "
+                 "get a wrapper");
+    }
+
+    // ── Rejected combinations.
+    {
+        const auto out = work / "reject_coalesce";
+        const auto r = recompile(recompile_bin, bin_path, config_path, out,
+                                 bank,
+                                 "--shards 1 --hook-seams all "
+                                 "--validate-live-bytes "
+                                 "--coalesce-fallthroughs",
+                                 work / "reject_coalesce.log");
         if (r.exit_code == 0)
-            fail("--hook-seams combined with --validate-live-bytes must be "
+            fail("--hook-seams combined with --coalesce-fallthroughs must be "
                  "rejected");
     }
     {

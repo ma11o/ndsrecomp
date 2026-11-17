@@ -683,8 +683,8 @@ std::unordered_map<uint64_t, armv4t::InlineLeaf> build_inline_leaves(
         // fall-through coalescing both bypass that symbol), and an inlined
         // copy at the call site would make it invisible to a mod that arms
         // the slot. Fall-through coalescing needs no matching check here --
-        // it requires --validate-live-bytes, which --hook-seams already
-        // rejects, so a hookable function is always its own leader.
+        // --hook-seams rejects --coalesce-fallthroughs, so a hookable
+        // function is always its own leader.
         if (find_hle_routine(hle_routines, funcs[leader]) ||
             find_hle_routine(hle_routines, fn) ||
             hook_keys.count(function_key(funcs[leader].addr,
@@ -1330,8 +1330,8 @@ void write_bank_body(const std::string& dir,
         const bool coalesced = block_end > index + 1u;
         const ResolvedHleRoutine* hle = find_hle_routine(hle_routines, fn);
         // Mutually exclusive with `hle` (--hook-seams rejects --hle-manifest)
-        // and never coalesced (--hook-seams rejects --validate-live-bytes,
-        // which --coalesce-fallthroughs requires), so `index == leader` and
+        // and never coalesced (--hook-seams rejects --coalesce-fallthroughs),
+        // so `index == leader` and
         // `block_end == index + 1` always hold here.
         const bool hookable = !hle &&
             hook_keys.count(function_key(fn.addr, fn.mode)) != 0u;
@@ -1543,23 +1543,26 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (!hook_seams_mode.empty() &&
-        (audit || validate_live_bytes || !hle_manifest_path.empty())) {
+        (audit || coalesce_fallthroughs || !hle_manifest_path.empty())) {
         // Both rejections are about what a wrapper would have to reconcile,
-        // not a fundamental incompatibility -- left for a later version (see
-        // docs/mod-hooks.md "Limits of the first version"):
-        //   --validate-live-bytes: a content-validated bank can hold more
-        //     than one generation at the same address, so "the seam" would
-        //     need to be per generation, not per bank; --coalesce-
-        //     fallthroughs (which requires --validate-live-bytes) also
-        //     merges a hookable function's own body into its caller's,
-        //     which would delete the public symbol the seam is anchored to.
+        // not a fundamental incompatibility (see docs/mod-hooks.md "Limits"):
+        //   --coalesce-fallthroughs: merges a hookable function's own body
+        //     into its caller's, which would delete the public symbol the
+        //     seam is anchored to.
         //   --hle-manifest: an HLE wrapper and a hook wrapper both want the
         //     public symbol and both retarget the private body's name; two
         //     independent wrapper generators racing for the same symbol is
         //     not a state worth emitting.
+        // --validate-live-bytes alone is fine: slots are per bank, and a
+        // content-validated bank describes exactly one generation of the
+        // bytes at its addresses (other generations go in other banks, with
+        // their own slots). The dispatch row still points at the public
+        // wrapper and carries the validation record, so a hook fires only
+        // after the live bytes matched this bank; a mismatch falls back to
+        // Tier 3 without entering the wrapper.
         std::fprintf(stderr,
             "--hook-seams requires emission and rejects --audit, "
-            "--validate-live-bytes, and --hle-manifest\n");
+            "--coalesce-fallthroughs, and --hle-manifest\n");
         return 2;
     }
 

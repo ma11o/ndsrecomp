@@ -187,9 +187,17 @@ clears them, and the diagnostics say so.
 - Only functions in **static banks** have seams. Code that runs on Tier 3 (on
   macOS that includes every overlay, since the live shard compiler is not
   available there) cannot be hooked until it is covered by a bank.
-- Content-validated banks (several generations at one address) need the slot
-  to be per generation; the design allows it — slots are per bank — but the
-  first version only targets immutable title banks.
+- Content-validated banks (`--validate-live-bytes`) have seams too: slots are
+  per bank, and each validated bank describes one generation of the bytes at
+  its addresses (another overlay at the same address is another bank, with
+  its own slots). Dispatch rows keep their validation record and name the
+  public wrapper, so a hook fires only after the live bytes matched; on a
+  mismatch the row is skipped and whatever else covers the address (another
+  bank, or Tier 3) runs instead, without this bank's hook. Only
+  `--coalesce-fallthroughs` is still rejected, because it folds a hookable
+  function into its caller and deletes the public symbol the seam lives on.
+  With `--prune-preceding-owned`, an address whose row was pruned in favour
+  of an earlier bank is reached through that bank's seam, not this one.
 - No synchronous guest calls from a handler; no mid-function (address-level)
   hooks. Both are natural follow-ups: the second is an enter seam on a
   basic-block leader.
