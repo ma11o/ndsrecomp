@@ -6,8 +6,8 @@
 // create that thread with a 64 MiB stack. The real runner main (main.cpp's
 // main(), renamed to nds_runner_main for this target) runs on it directly.
 //
-// Everything the user touches lives in the app's external files directory
-// (/sdcard/Android/data/<app-id>/files), which adb can write without root:
+// Everything the user touches lives in one data directory (see SDL_main:
+// the internal or the external files directory, whichever holds the ROM):
 //   *.nds          the ROM (the first one found is used)
 //   args.txt       optional: replaces the default runner arguments, one per line
 //   err.log        stderr/stdout of the run (Android drops stderr otherwise)
@@ -95,13 +95,27 @@ extern "C" int SDL_main(int /*argc*/, char* /*argv*/[]) {
     // The runner window is resizable, which SDL takes as "any orientation";
     // every layout is wider than tall, so keep the device in landscape.
     SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
+    // Data directory: the internal one (/data/data/<app-id>/files, reachable
+    // from a PC with `adb shell run-as`) when it holds a ROM, else the
+    // external one (reachable from file managers, and from adb on most
+    // devices; some firmware, e.g. the AYN Odin, denies adb all shared
+    // storage), else the internal one.
+    const char* internal = SDL_GetAndroidInternalStoragePath();
     const char* external = SDL_GetAndroidExternalStoragePath();
-    if (!external) {
+    std::string dir;
+    if (internal && !find_rom(internal).empty())
+        dir = internal;
+    else if (external && !find_rom(external).empty())
+        dir = external;
+    else if (internal)
+        dir = internal;
+    else if (external)
+        dir = external;
+    if (dir.empty()) {
         __android_log_print(ANDROID_LOG_ERROR, "ndsrecomp",
-                            "no external storage: %s", SDL_GetError());
+                            "no storage: %s", SDL_GetError());
         return 1;
     }
-    const std::string dir = external;
     logi("files dir: %s", dir);
 
     // Assets first (relative paths open from the APK), then move into the
@@ -144,7 +158,11 @@ extern "C" int SDL_main(int /*argc*/, char* /*argv*/[]) {
         if (rom.empty()) {
             std::fprintf(stderr, "[android] no .nds in %s\n", dir.c_str());
             SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "ndsrecomp",
-                ("No .nds ROM in\n" + dir).c_str(), nullptr);
+                ("No .nds ROM. Put one in\n" +
+                 std::string(external ? external : "(no external storage)") +
+                 "\nor (adb run-as)\n" + std::string(internal ? internal : ""))
+                    .c_str(),
+                nullptr);
             return 1;
         }
         for (const char* a : {"--rom"}) run.args.push_back(a);
