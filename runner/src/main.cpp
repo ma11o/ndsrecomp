@@ -393,6 +393,7 @@ int main(int argc, char** argv) {
     std::string rom_path;
     std::string config_path = "game.toml";
     std::string cli_screen_layout;
+    std::string cli_layout_state_path;
     std::string cli_fullscreen;
     std::string cli_adaptive_screens;
     std::string cli_widescreen_width;
@@ -528,6 +529,8 @@ int main(int argc, char** argv) {
             config_explicit = true;
         } else if (a == "--screen-layout" && i + 1 < argc) {
             cli_screen_layout = argv[++i];
+        } else if (a == "--layout-state-path" && i + 1 < argc) {
+            cli_layout_state_path = argv[++i];
         } else if (a == "--fullscreen" && i + 1 < argc) {
             cli_fullscreen = argv[++i];
         } else if (a == "--adaptive-widescreen" && i + 1 < argc) {
@@ -682,7 +685,8 @@ int main(int argc, char** argv) {
                 "[--firmware-path firmware.bin] "
                 "[--firmware-state-path mutable-firmware.bin] "
                 "[--config game.toml] "
-                "[--screen-layout stacked|separate] "
+                "[--screen-layout stacked|separate|side-by-side|hybrid] "
+                "[--layout-state-path FILE] "
                 "[--fullscreen off|borderless|exclusive] "
                 "[--adaptive-widescreen none|top|bottom|both] "
                 "[--widescreen-width even:256..448] "
@@ -784,7 +788,7 @@ int main(int argc, char** argv) {
                                      &frontend_options.screen_layout)) {
             std::fprintf(stderr,
                          "invalid NDS_SCREEN_LAYOUT "
-                         "(expected stacked or separate)\n");
+                         "(expected stacked, separate, side-by-side, or hybrid)\n");
             return 2;
         }
     }
@@ -919,12 +923,19 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
+    // The layout picked in game (layout hotkeys) wins over the config and
+    // the environment; an explicit --screen-layout still wins over it.
+    frontend_options.layout_state_path = cli_layout_state_path;
+    if (frontend_options.screen_layout != NdsScreenLayout::Separate)
+        nds_load_layout_state(frontend_options.layout_state_path,
+                              &frontend_options.screen_layout,
+                              &frontend_options.hybrid_top_size);
     if (!cli_screen_layout.empty() &&
         !nds_parse_screen_layout(cli_screen_layout,
                                  &frontend_options.screen_layout)) {
         std::fprintf(stderr,
                      "invalid --screen-layout "
-                     "(expected stacked or separate)\n");
+                     "(expected stacked, separate, side-by-side, or hybrid)\n");
         return 2;
     }
     if (!cli_adaptive_screens.empty() &&

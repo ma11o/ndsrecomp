@@ -934,21 +934,21 @@ SDL_GameController* open_first_controller() {
 }
 
 void set_touch_from_mouse(float x, float y, bool down,
-                          NdsScreenLayout layout, int logical_width) {
-    // Coordinates are expected in the renderer's logical DS-space.
-    const float bottom_origin =
-        layout == NdsScreenLayout::Separate ? 0.0f : kScreenHeight;
-    const float left =
-        static_cast<float>((logical_width - kScreenWidth) / 2);
-    if (!down || x < left || x >= left + kScreenWidth ||
-        y < bottom_origin || y >= bottom_origin + kScreenHeight) {
+                          const NdsLogicalRect& touch) {
+    // Coordinates are expected in the renderer's logical space; `touch` is
+    // where the DS touch area is drawn there (any size, any position).
+    if (!down || touch.width <= 0 || touch.height <= 0 ||
+        x < touch.x || x >= touch.x + touch.width ||
+        y < touch.y || y >= touch.y + touch.height) {
         nds_set_touch(0, 0, false);
         return;
     }
     const auto touch_x = static_cast<uint16_t>(std::clamp<int>(
-        static_cast<int>(x - left), 0, kScreenWidth - 1));
+        static_cast<int>((x - touch.x) * kScreenWidth / touch.width),
+        0, kScreenWidth - 1));
     const auto touch_y = static_cast<uint16_t>(std::clamp<int>(
-        static_cast<int>(y - bottom_origin), 0, kScreenHeight - 1));
+        static_cast<int>((y - touch.y) * kScreenHeight / touch.height),
+        0, kScreenHeight - 1));
     nds_set_touch(touch_x, touch_y, true);
 }
 
@@ -1328,7 +1328,26 @@ struct FrontendPresentation {
     int canvas_width = kScreenWidth;
     int configured_sample_scale = 1;
     int sample_scale = 1;
+    // Single-window layout (switchable at runtime) and where each screen is
+    // drawn on the logical canvas; see layout_combined_presentation().
+    NdsScreenLayout layout = NdsScreenLayout::Stacked;
+    NdsHybridTopSize top_size = NdsHybridTopSize::Small;
+    SDL_Rect top_rect{0, 0, kScreenWidth, kScreenHeight};
+    SDL_Rect bottom_rect{0, kScreenHeight, kScreenWidth, kScreenHeight};
+    int logical_width = kScreenWidth;
+    int logical_height = kScreenHeight * 2;
 };
+
+// Where the debug port's touch command aims: the bottom-screen renderer and
+// the DS touch area in its logical units (see nds_frontend_debug_touch).
+SDL_Renderer* g_debug_touch_renderer = nullptr;
+NdsLogicalRect g_debug_touch_rect{};
+
+void nds_frontend_set_debug_touch_target(SDL_Renderer* renderer,
+                                         const NdsLogicalRect& rect) {
+    g_debug_touch_renderer = renderer;
+    g_debug_touch_rect = rect;
+}
 
 // docs/frame_interpolation.md, MVP blend mode. Holds the previous DS frame's
 // post-compositor ARGB pixels per screen plus the scratch the blend is built
@@ -1381,6 +1400,7 @@ uint32_t fullscreen_flags(NdsFullscreenMode mode) {
 #endif
 
 void destroy_presentation(FrontendPresentation& presentation) {
+    g_debug_touch_renderer = nullptr;
     for (SDL_Texture*& texture : presentation.sample_targets) {
         if (texture) SDL_DestroyTexture(texture);
         texture = nullptr;
@@ -1680,11 +1700,88 @@ void draw_savestate_notice(SDL_Renderer* renderer,
     }
 }
 
+// Where each screen goes on the shared canvas of a single-window layout, in
+// the renderer's logical units. Hybrid shrinks the top screen and puts it
+// at the right of the bottom one; Hidden leaves only the bottom screen.
+void layout_combined_presentation(FrontendPresentation& presentation) {
+    const int w0 = presentation.screen_widths[0];
+    const int w1 = presentation.screen_widths[1];
+    const int h = kScreenHeight;
+    switch (presentation.layout) {
+        case NdsScreenLayout::SideBySide:
+            presentation.top_rect = {0, 0, w0, h};
+            presentation.bottom_rect = {w0, 0, w1, h};
+            presentation.logical_width = w0 + w1;
+            presentation.logical_height = h;
+            return;
+        case NdsScreenLayout::Hybrid: {
+            int num = 1;
+            int den = 3;
+            switch (presentation.top_size) {
+                case NdsHybridTopSize::Hidden: num = 0; den = 1; break;
+                case NdsHybridTopSize::Small:  num = 1; den = 3; break;
+                case NdsHybridTopSize::Medium: num = 1; den = 2; break;
+                case NdsHybridTopSize::Large:  num = 2; den = 3; break;
+            }
+            const int tw = (w0 * num + den / 2) / den;
+            const int th = (h * num + den / 2) / den;
+            presentation.bottom_rect = {0, 0, w1, h};
+            presentation.top_rect = {w1, 0, tw, th};
+            presentation.logical_width = w1 + tw;
+            presentation.logical_height = h;
+            return;
+        }
+        case NdsScreenLayout::Stacked:
+        case NdsScreenLayout::Separate:
+            break;
+    }
+    const int cw = presentation.canvas_width;
+    presentation.top_rect = {(cw - w0) / 2, 0, w0, h};
+    presentation.bottom_rect = {(cw - w1) / 2, h, w1, h};
+    presentation.logical_width = cw;
+    presentation.logical_height = h * 2;
+}
+
+// The DS touch area inside the drawn bottom screen (an adaptive-widescreen
+// bottom texture keeps the native 256 columns centred).
+NdsLogicalRect presentation_bottom_touch(
+        const FrontendPresentation& presentation) {
+    if (presentation.separate) {
+        return {(presentation.screen_widths[1] - kScreenWidth) / 2, 0,
+                kScreenWidth, kScreenHeight};
+    }
+    const SDL_Rect& r = presentation.bottom_rect;
+    const int w1 = presentation.screen_widths[1];
+    const int inset = (w1 - kScreenWidth) / 2;
+    return {r.x + inset * r.w / w1, r.y, kScreenWidth * r.w / w1, r.h};
+}
+
+bool apply_combined_logical(FrontendPresentation& presentation) {
+    layout_combined_presentation(presentation);
+    SDL_Renderer* renderer = presentation.renderers[0];
+    if (!renderer) return false;
+    // Stacked keeps the old pixel-exact integer scaling; the switchable
+    // layouts fill the window instead.
+    const bool integer = presentation.layout == NdsScreenLayout::Stacked;
+#if defined(NDS_HAVE_SDL3)
+    return SDL_SetRenderLogicalPresentation(
+        renderer, presentation.logical_width, presentation.logical_height,
+        integer ? SDL_LOGICAL_PRESENTATION_INTEGER_SCALE
+                : SDL_LOGICAL_PRESENTATION_LETTERBOX);
+#else
+    SDL_RenderSetIntegerScale(renderer, integer ? SDL_TRUE : SDL_FALSE);
+    return SDL_RenderSetLogicalSize(renderer, presentation.logical_width,
+                                    presentation.logical_height) == 0;
+#endif
+}
+
 bool create_presentation(const NdsFrontendOptions& options,
                          FrontendPresentation& presentation,
                          bool allow_gl_top = true) {
     presentation.separate =
         options.screen_layout == NdsScreenLayout::Separate;
+    presentation.layout = options.screen_layout;
+    presentation.top_size = options.hybrid_top_size;
 #if defined(NDS_HAVE_COMPUTE_RENDERER)
     const char* direct_selection =
         std::getenv("NDS_COMPUTE_DIRECT_PRESENT");
@@ -1717,9 +1814,10 @@ bool create_presentation(const NdsFrontendOptions& options,
     presentation.canvas_width = std::max(
         presentation.screen_widths[0],
         presentation.screen_widths[1]);
+    layout_combined_presentation(presentation);
     const int first_height = presentation.separate
         ? kScreenHeight * kWindowScale
-        : kScreenHeight * 2 * kWindowScale;
+        : presentation.logical_height * kWindowScale;
     const uint64_t top_window_flags =
         SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI |
         (presentation.gl_top
@@ -1729,7 +1827,7 @@ bool create_presentation(const NdsFrontendOptions& options,
                                : "ndsrecomp firmware preview",
         SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
         (presentation.separate ? presentation.screen_widths[0]
-                               : presentation.canvas_width) * kWindowScale,
+                               : presentation.logical_width) * kWindowScale,
         first_height,
         top_window_flags);
     if (!presentation.windows[0]) {
@@ -1792,10 +1890,10 @@ bool create_presentation(const NdsFrontendOptions& options,
                 SDL_GetWindowID(presentation.windows[screen]);
             continue;
         }
-        const int logical_height =
-            !presentation.separate && screen == 0
-                ? kScreenHeight * 2 : kScreenHeight;
-        if (screen == 0 || presentation.separate) {
+        const int logical_height = kScreenHeight;
+        if (!presentation.separate && screen == 0) {
+            apply_combined_logical(presentation);
+        } else if (presentation.separate) {
             set_render_logical_size(
                 presentation.renderers[screen],
                 presentation.separate
@@ -1976,15 +2074,10 @@ PresentationTicks present_screens(FrontendPresentation& presentation,
         start = SDL_GetPerformanceCounter();
         SDL_SetRenderDrawColor(renderer, 20, 20, 20, 255);
         SDL_RenderClear(renderer);
-        const SDL_Rect top_rect{
-            (presentation.canvas_width -
-             presentation.screen_widths[0]) / 2,
-            0, presentation.screen_widths[0], kScreenHeight};
-        const SDL_Rect bottom_rect{
-            (presentation.canvas_width -
-             presentation.screen_widths[1]) / 2,
-            kScreenHeight, presentation.screen_widths[1], kScreenHeight};
-        render_screen(presentation, 0, top_rect);
+        const SDL_Rect top_rect = presentation.top_rect;
+        const SDL_Rect bottom_rect = presentation.bottom_rect;
+        if (top_rect.w > 0 && top_rect.h > 0)
+            render_screen(presentation, 0, top_rect);
         render_screen(presentation, 1, bottom_rect);
         if (virtual_stylus_visible)
             draw_virtual_stylus(renderer, bottom_rect,
@@ -2053,16 +2146,92 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
         : presentation.canvas_width;
     const int bottom_content_left =
         (bottom_logical_width - kScreenWidth) / 2;
+    const NdsLogicalRect separate_bottom_touch =
+        presentation_bottom_touch(presentation);
     const int top_content_left = presentation.separate
         ? 0 : (presentation.canvas_width - presentation.screen_widths[0]) / 2;
-    const NdsLogicalRect stacked_top_screen{
+    // Shared-window rectangles in logical units. They follow the runtime
+    // layout switch (refresh_layout_rects); the selftests above still use
+    // the fixed stacked offsets.
+    NdsLogicalRect stacked_top_screen{
         top_content_left, 0, presentation.screen_widths[0], kScreenHeight};
-    const NdsLogicalRect stacked_bottom_touch{
+    NdsLogicalRect stacked_bottom_touch{
         bottom_content_left, kScreenHeight, kScreenWidth, kScreenHeight};
+    auto refresh_layout_rects = [&]() {
+        if (presentation.separate) return;
+        stacked_top_screen = {presentation.top_rect.x, presentation.top_rect.y,
+                              presentation.top_rect.w, presentation.top_rect.h};
+        stacked_bottom_touch = presentation_bottom_touch(presentation);
+        nds_frontend_set_debug_touch_target(presentation.renderers[1],
+                                            stacked_bottom_touch);
+    };
+    if (presentation.separate) {
+        nds_frontend_set_debug_touch_target(
+            presentation.renderers[1], presentation_bottom_touch(presentation));
+    }
+    refresh_layout_rects();
+    auto bottom_touch_rect = [&]() -> NdsLogicalRect {
+        return presentation.separate ? separate_bottom_touch
+                                     : stacked_bottom_touch;
+    };
+    // Runtime layout switch (single-window layouts only). The cycle order
+    // is hybrid -> side-by-side -> stacked; the second hotkey steps the
+    // hybrid top size small -> medium -> large -> hidden.
+    auto switch_layout = [&](bool cycle_layout) -> std::string {
+        if (presentation.separate)
+            return "Layout: separate windows (restart to change)";
+        if (cycle_layout) {
+            switch (presentation.layout) {
+                case NdsScreenLayout::Hybrid:
+                    presentation.layout = NdsScreenLayout::SideBySide; break;
+                case NdsScreenLayout::SideBySide:
+                    presentation.layout = NdsScreenLayout::Stacked; break;
+                default:
+                    presentation.layout = NdsScreenLayout::Hybrid; break;
+            }
+        } else {
+            if (presentation.layout != NdsScreenLayout::Hybrid) {
+                presentation.layout = NdsScreenLayout::Hybrid;
+            } else {
+                switch (presentation.top_size) {
+                    case NdsHybridTopSize::Small:
+                        presentation.top_size = NdsHybridTopSize::Medium; break;
+                    case NdsHybridTopSize::Medium:
+                        presentation.top_size = NdsHybridTopSize::Large; break;
+                    case NdsHybridTopSize::Large:
+                        presentation.top_size = NdsHybridTopSize::Hidden; break;
+                    case NdsHybridTopSize::Hidden:
+                        presentation.top_size = NdsHybridTopSize::Small; break;
+                }
+            }
+        }
+        if (!apply_combined_logical(presentation)) {
+            std::fprintf(stderr, "[sdl] layout switch failed: %s\n",
+                         SDL_GetError());
+        }
+        refresh_layout_rects();
+        if (!options.layout_state_path.empty() &&
+            !nds_save_layout_state(options.layout_state_path,
+                                   presentation.layout,
+                                   presentation.top_size)) {
+            std::fprintf(stderr, "[sdl] could not write %s\n",
+                         options.layout_state_path.c_str());
+        }
+        std::string text = std::string("Layout: ") +
+            nds_screen_layout_name(presentation.layout);
+        if (presentation.layout == NdsScreenLayout::Hybrid) {
+            text += " (top ";
+            text += nds_hybrid_top_size_name(presentation.top_size);
+            text += ")";
+        }
+        std::fprintf(stderr, "[sdl] %s\n", text.c_str());
+        return text;
+    };
     std::fprintf(stderr,
-        "[sdl] layout=%s fullscreen=%s adaptive=%s supersampling=%ux aa=%ux "
-        "internal=%ux\n",
+        "[sdl] layout=%s hybrid_top=%s fullscreen=%s adaptive=%s "
+        "supersampling=%ux aa=%ux internal=%ux\n",
         nds_screen_layout_name(options.screen_layout),
+        nds_hybrid_top_size_name(options.hybrid_top_size),
         nds_fullscreen_mode_name(options.fullscreen),
         nds_adaptive_screens_name(options.adaptive_screens),
         static_cast<unsigned>(options.supersampling),
@@ -2132,6 +2301,8 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
             SDL_Quit();
             return 1;
         }
+        nds_frontend_set_debug_touch_target(
+            presentation.renderers[1], bottom_touch_rect());
     }
     nds_gpu2d_set_direct_present(
         nds_compute_host_has_visible_context());
@@ -3147,12 +3318,19 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
                             set_touch_from_mouse(
                                 static_cast<float>(last_touch_event_x),
                                 static_cast<float>(last_touch_event_y),
-                                true, options.screen_layout,
-                                bottom_logical_width);
+                                true, bottom_touch_rect());
                         } else {
                             nds_set_touch(0, 0, false);
                         }
                     }
+                } else if (!mph_prime_active() &&
+                           (scancode == SDL_SCANCODE_L ||
+                            scancode == SDL_SCANCODE_K)) {
+                    // L: next screen layout, K: hybrid top-screen size.
+                    savestate_notice =
+                        switch_layout(scancode == SDL_SCANCODE_L);
+                    savestate_notice_until = SDL_GetPerformanceCounter() +
+                        frequency * 2u;
                 } else if (scancode == SDL_SCANCODE_ESCAPE) {
                     if (relative_mouse.captured() || virtual_stylus_active())
                         release_relative_mouse();
@@ -3237,7 +3415,21 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
             if (event.type == SDL_CONTROLLERBUTTONDOWN) {
                 const auto button = static_cast<SDL_GameControllerButton>(
                     sdl_controller_button(event));
-                if (process_virtual_stylus_pad(MphPadInputKind::Button,
+                const auto stylus_pad_owns = [&](const MphPadBinding& b) {
+                    return b.kind == MphPadInputKind::Button &&
+                           b.button == button;
+                };
+                if (!mph_prime_active() &&
+                    !stylus_pad_owns(virtual_stylus_pad_hold) &&
+                    !stylus_pad_owns(virtual_stylus_pad_tap) &&
+                    (button == SDL_CONTROLLER_BUTTON_RIGHTSTICK ||
+                     button == SDL_CONTROLLER_BUTTON_LEFTSTICK)) {
+                    // R3: next screen layout, L3: hybrid top-screen size.
+                    savestate_notice = switch_layout(
+                        button == SDL_CONTROLLER_BUTTON_RIGHTSTICK);
+                    savestate_notice_until = SDL_GetPerformanceCounter() +
+                        frequency * 2u;
+                } else if (process_virtual_stylus_pad(MphPadInputKind::Button,
                                                button, true)) {
                     // Consumed by the generic lower-screen pointer helper.
                 } else if (process_mph_prime_pad(MphPadInputKind::Button, button,
@@ -3378,8 +3570,7 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
                 touch_release_pending = false;
                 touch_frames_held = 0;
                 set_touch_from_mouse(event.button.x, event.button.y, true,
-                                     options.screen_layout,
-                                     bottom_logical_width);
+                                     bottom_touch_rect());
             }
             if (!virtual_stylus_mouse_consumed &&
                 event.type == SDL_MOUSEBUTTONUP &&
@@ -3394,14 +3585,12 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
                     touch_release_pending = true;
                 else
                     set_touch_from_mouse(event.button.x, event.button.y, false,
-                                         options.screen_layout,
-                                         bottom_logical_width);
+                                         bottom_touch_rect());
             }
             if (event.type == SDL_MOUSEMOTION && mouse_down &&
                 event.motion.windowID == presentation.window_ids[1])
                 set_touch_from_mouse(event.motion.x, event.motion.y, true,
-                                     options.screen_layout,
-                                     bottom_logical_width);
+                                     bottom_touch_rect());
             if (event.type == SDL_MOUSEMOTION &&
                 virtual_stylus_active() &&
                 (event.motion.windowID == presentation.window_ids[0] ||
@@ -4306,6 +4495,36 @@ bool nds_frontend_debug_touch(uint16_t x, uint16_t y, bool down) {
     event.button.down = down;
 #endif
     event.button.clicks = 1;
+    if (SDL_Renderer* renderer = g_debug_touch_renderer) {
+        // Aim at the middle of the DS pixel inside the drawn touch area and
+        // map that logical point back to window coordinates, so the event
+        // lands right in every layout and window size.
+        const NdsLogicalRect touch = g_debug_touch_rect;
+        const float lx = touch.x + (x + 0.5f) * touch.width / kScreenWidth;
+        const float ly = touch.y + (y + 0.5f) * touch.height / kScreenHeight;
+#if defined(NDS_HAVE_SDL3)
+        float wx = lx;
+        float wy = ly;
+        if (SDL_RenderCoordinatesToWindow(renderer, lx, ly, &wx, &wy)) {
+            event.button.x = wx;
+            event.button.y = wy;
+            const bool pushed = sdl_push_event(event);
+            if (pushed) ++g_input_debug.debug_touch_events;
+            else ++g_input_debug.debug_event_errors;
+            return pushed;
+        }
+#else
+        int wx = 0;
+        int wy = 0;
+        SDL_RenderLogicalToWindow(renderer, lx, ly, &wx, &wy);
+        event.button.x = wx;
+        event.button.y = wy;
+        const bool pushed = sdl_push_event(event);
+        if (pushed) ++g_input_debug.debug_touch_events;
+        else ++g_input_debug.debug_event_errors;
+        return pushed;
+#endif
+    }
     event.button.x = (g_input_debug.bottom_content_left +
                       static_cast<int>(x)) * kWindowScale;
     event.button.y = (g_input_debug.separate ? static_cast<int>(y)

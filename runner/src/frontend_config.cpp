@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <exception>
+#include <cstdio>
 #include <cstdlib>
 
 #include "toml.hpp"
@@ -40,7 +41,85 @@ bool nds_parse_screen_layout(const std::string& value,
         *out = NdsScreenLayout::Separate;
         return true;
     }
+    if (normalized == "side-by-side" || normalized == "side_by_side" ||
+        normalized == "sidebyside" || normalized == "horizontal") {
+        *out = NdsScreenLayout::SideBySide;
+        return true;
+    }
+    if (normalized == "hybrid") {
+        *out = NdsScreenLayout::Hybrid;
+        return true;
+    }
     return false;
+}
+
+bool nds_parse_hybrid_top_size(const std::string& value,
+                               NdsHybridTopSize* out) {
+    if (!out) return false;
+    const std::string normalized = lower_ascii(value);
+    if (normalized == "hidden" || normalized == "off" || normalized == "none")
+        *out = NdsHybridTopSize::Hidden;
+    else if (normalized == "small")
+        *out = NdsHybridTopSize::Small;
+    else if (normalized == "medium")
+        *out = NdsHybridTopSize::Medium;
+    else if (normalized == "large")
+        *out = NdsHybridTopSize::Large;
+    else
+        return false;
+    return true;
+}
+
+const char* nds_hybrid_top_size_name(NdsHybridTopSize value) {
+    switch (value) {
+        case NdsHybridTopSize::Hidden: return "hidden";
+        case NdsHybridTopSize::Small:  return "small";
+        case NdsHybridTopSize::Medium: return "medium";
+        case NdsHybridTopSize::Large:  return "large";
+    }
+    return "small";
+}
+
+void nds_load_layout_state(const std::string& path,
+                           NdsScreenLayout* layout,
+                           NdsHybridTopSize* top_size) {
+    if (path.empty()) return;
+    FILE* file = std::fopen(path.c_str(), "rb");
+    if (!file) return;
+    char line[128];
+    while (std::fgets(line, sizeof(line), file)) {
+        std::string text(line);
+        while (!text.empty() &&
+               std::isspace(static_cast<unsigned char>(text.back())))
+            text.pop_back();
+        const size_t eq = text.find('=');
+        if (eq == std::string::npos) continue;
+        const std::string key = text.substr(0, eq);
+        const std::string value = text.substr(eq + 1);
+        if (key == "layout" && layout) {
+            NdsScreenLayout parsed{};
+            // Separate opens two windows; only the switchable single-window
+            // layouts are restored.
+            if (nds_parse_screen_layout(value, &parsed) &&
+                parsed != NdsScreenLayout::Separate)
+                *layout = parsed;
+        } else if (key == "hybrid_top" && top_size) {
+            nds_parse_hybrid_top_size(value, top_size);
+        }
+    }
+    std::fclose(file);
+}
+
+bool nds_save_layout_state(const std::string& path,
+                           NdsScreenLayout layout,
+                           NdsHybridTopSize top_size) {
+    if (path.empty()) return false;
+    FILE* file = std::fopen(path.c_str(), "wb");
+    if (!file) return false;
+    std::fprintf(file, "layout=%s\nhybrid_top=%s\n",
+                 nds_screen_layout_name(layout),
+                 nds_hybrid_top_size_name(top_size));
+    return std::fclose(file) == 0;
 }
 
 bool nds_parse_fullscreen_mode(const std::string& value,
@@ -420,7 +499,13 @@ bool nds_parse_local_wireless_base_port(const std::string& value,
 }
 
 const char* nds_screen_layout_name(NdsScreenLayout value) {
-    return value == NdsScreenLayout::Separate ? "separate" : "stacked";
+    switch (value) {
+        case NdsScreenLayout::Separate:   return "separate";
+        case NdsScreenLayout::SideBySide: return "side-by-side";
+        case NdsScreenLayout::Hybrid:     return "hybrid";
+        case NdsScreenLayout::Stacked:    break;
+    }
+    return "stacked";
 }
 
 const char* nds_frame_interpolation_name(NdsFrameInterpolation value) {
@@ -552,7 +637,20 @@ bool nds_load_frontend_config(const std::string& path,
                                          &options->screen_layout)) {
                 if (error) {
                     *error =
-                        "display.screen_layout must be stacked or separate";
+                        "display.screen_layout must be stacked, separate, "
+                        "side-by-side, or hybrid";
+                }
+                return false;
+            }
+        }
+        if (const auto value =
+                (*display)["hybrid_top_size"].value<std::string>()) {
+            if (!nds_parse_hybrid_top_size(*value,
+                                           &options->hybrid_top_size)) {
+                if (error) {
+                    *error =
+                        "display.hybrid_top_size must be hidden, small, "
+                        "medium, or large";
                 }
                 return false;
             }

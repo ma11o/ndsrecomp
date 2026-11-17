@@ -12,6 +12,18 @@
 enum class NdsScreenLayout : uint8_t {
     Stacked,
     Separate,
+    // Single-window layouts that can be switched while playing.
+    SideBySide,  // top left, bottom right, same size
+    Hybrid,      // bottom large on the left, top small on the right
+};
+
+// Size of the top screen in the Hybrid layout, relative to the bottom one.
+// Hidden leaves only the bottom screen.
+enum class NdsHybridTopSize : uint8_t {
+    Hidden,
+    Small,   // 1/3
+    Medium,  // 1/2
+    Large,   // 2/3
 };
 
 enum class NdsFullscreenMode : uint8_t {
@@ -193,6 +205,10 @@ struct NdsFrontendOptions {
     // title-owned setting in this config is rejected for any other ROM.
     std::string expected_rom_sha1;
     NdsScreenLayout screen_layout = NdsScreenLayout::Stacked;
+    NdsHybridTopSize hybrid_top_size = NdsHybridTopSize::Small;
+    // Optional file that keeps the last layout picked with the layout
+    // hotkeys (key=value lines). Empty disables persistence.
+    std::string layout_state_path;
     NdsFullscreenMode fullscreen = NdsFullscreenMode::Off;
     NdsStartupMode startup_mode = NdsStartupMode::Preserve;
     NdsBootMode boot_mode = NdsBootMode::Lle;
@@ -327,6 +343,17 @@ bool nds_load_frontend_config(const std::string& path,
                               std::string* error);
 bool nds_parse_screen_layout(const std::string& value,
                              NdsScreenLayout* out);
+bool nds_parse_hybrid_top_size(const std::string& value,
+                               NdsHybridTopSize* out);
+const char* nds_hybrid_top_size_name(NdsHybridTopSize value);
+// Read / write the persisted layout file. Load leaves the options untouched
+// when the file is missing or unreadable.
+void nds_load_layout_state(const std::string& path,
+                           NdsScreenLayout* layout,
+                           NdsHybridTopSize* top_size);
+bool nds_save_layout_state(const std::string& path,
+                           NdsScreenLayout layout,
+                           NdsHybridTopSize top_size);
 bool nds_parse_fullscreen_mode(const std::string& value,
                                NdsFullscreenMode* out);
 enum class NdsFullscreenOverrideError : uint8_t {
