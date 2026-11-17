@@ -723,6 +723,9 @@ bool nds_load_frontend_config(const std::string& path,
             }
             options->cartridge_save.size = static_cast<uint32_t>(*value);
         }
+        if (const auto value = (*cartridge)["instant_transfer"].value<bool>()) {
+            options->cartridge_instant_transfer = *value;
+        }
         const uint32_t size = options->cartridge_save.size;
         const bool power_of_two = size != 0u && (size & (size - 1u)) == 0u;
         if (options->cartridge_save.type == NdsCartridgeSaveType::None) {

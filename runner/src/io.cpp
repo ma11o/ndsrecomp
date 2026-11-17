@@ -530,7 +530,10 @@ void math_reg_write(uint32_t addr, uint32_t value, uint32_t width) {
     }
 }
 
+bool g_card_instant_transfer = false;
+
 void schedule_card_event(uint64_t delay, bool end_event) {
+    if (g_card_instant_transfer) delay = 1;
     g_card_deadline = active_system_timestamp() + delay;
     g_card_end_event = end_event;
     nds_reschedule_slice(g_card_deadline);
@@ -1999,6 +2002,12 @@ bool nds_io_load_cartridge(const uint8_t* rom, uint32_t rom_size,
         }
     }
     return true;
+}
+
+void nds_io_set_card_instant_transfer(bool enabled) {
+    g_card_instant_transfer = enabled;
+    if (enabled)
+        std::fprintf(stderr, "[card] instant transfer: on (cartridge.instant_transfer)\n");
 }
 
 void nds_io_configure_cartridge_save(

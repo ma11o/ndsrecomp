@@ -303,6 +303,10 @@ struct NdsFrontendOptions {
     // MPH consumes unbounded host deltas through its native aim fields.
     bool relative_mouse_direct_aim = false;
     NdsCartridgeSaveConfig cartridge_save{};
+    // [cartridge] instant_transfer: complete gamecard ROM commands and data
+    // words after a token delay instead of modelling the ROMCTRL gaps and
+    // transfer clock. Off by default (hardware-paced timing).
+    bool cartridge_instant_transfer = false;
     NdsNetworkOptions network{};
     NdsLocalWirelessOptions local_wireless{};
     NdsPerfGovernorMode perf_governor_mode = NdsPerfGovernorMode::Auto;

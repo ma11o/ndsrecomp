@@ -1833,6 +1833,7 @@ int main(int argc, char** argv) {
     nds_io_set_cartridge_save_path(save_path.c_str());
     nds_io_set_firmware_save_path(cli_firmware_state_path.c_str());
     nds_io_configure_cartridge_save(frontend_options.cartridge_save);
+    nds_io_set_card_instant_transfer(frontend_options.cartridge_instant_transfer);
     if (!rom.empty()) {
         const char* type = "none";
         switch (frontend_options.cartridge_save.type) {

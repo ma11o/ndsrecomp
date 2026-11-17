@@ -335,6 +335,9 @@ uint32_t       nds_firmware_size();
 // ARM7 BIOS at runtime. Neither input is compiled into native objects.
 bool     nds_io_load_cartridge(const uint8_t* rom, uint32_t rom_size,
                                const uint8_t* arm7_bios, uint32_t bios_size);
+// Gamecard ROM transfers finish almost immediately when enabled (default:
+// off = ROMCTRL gap / transfer-clock timing like hardware).
+void     nds_io_set_card_instant_transfer(bool enabled);
 void     nds_io_configure_cartridge_save(
              const NdsCartridgeSaveConfig& config);
 // Interactive play defaults to a battery-save file derived from the ROM.
