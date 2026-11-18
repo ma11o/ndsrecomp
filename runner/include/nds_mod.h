@@ -69,6 +69,39 @@ void nds_mod_write32(NdsHookCtx* ctx, uint32_t addr, uint32_t value);
 void nds_mod_write16(NdsHookCtx* ctx, uint32_t addr, uint16_t value);
 void nds_mod_write8 (NdsHookCtx* ctx, uint32_t addr, uint8_t value);
 
+// ---- Extended BG (host tiles over a world map) -----------------------------
+// Replace what a TEXT BG of one 2D engine draws with host-side tiles looked up
+// through a 32-bit world map, so a layer is no longer limited to the 1024
+// tiles a VRAM screen entry can name. The guest keeps scrolling the BG as
+// usual: the runner unwraps the latched BGxHOFS/VOFS ring position into world
+// space using the origin hint below (world pixel at screen (0,0) this frame),
+// which only has to be within half a ring (128/256 px) of the truth.
+// Priority, blending, windows and OBJ/3D ordering are unchanged -- only the
+// pixels of that BG come from here. See docs/mod-hooks.md "Extended BG".
+//
+// Call from a hook (the emulation thread). Data is copied; the caller may
+// free it after the call. engine 0 = A (main), 1 = B (sub); bg 0..3.
+#define NDS_BGEXT_EMPTY 0xFFFFFFFFu   // map cell: transparent
+#define NDS_BGEXT_HFLIP (1u << 24)
+#define NDS_BGEXT_VFLIP (1u << 25)
+typedef struct NdsBgExtDesc {
+    uint32_t        scale;       // 1 = 8x8 px tiles; N = (8N)x(8N) (sampled at native res)
+    uint32_t        tile_count;
+    const uint16_t* tiles;       // tile_count * (8*scale)^2 RGB555, bit15 = opaque
+    uint32_t        map_w, map_h;  // world size in 8x8 (native) cells
+    const uint32_t* map;         // map_w*map_h: bits 0-23 tile, HFLIP, VFLIP, or EMPTY
+    uint16_t        bgcnt_value; // draw from here only while (BGCNT & mask) == value,
+    uint16_t        bgcnt_mask;  // else the VRAM path draws (another screen reusing the BG)
+} NdsBgExtDesc;
+int  nds_bgext_set(int engine, int bg, const NdsBgExtDesc* desc);  // 0 = ok
+void nds_bgext_clear(int engine, int bg);                         // back to VRAM
+int  nds_bgext_active(int engine, int bg);
+void nds_bgext_origin(int engine, int bg, int32_t world_x, int32_t world_y);
+// Overwrite a w x h rectangle of map cells at (x, y) (clipped to the map).
+// Cheap when nothing changes; otherwise waits for queued scanlines first.
+int  nds_bgext_write_cells(int engine, int bg, uint32_t x, uint32_t y,
+                           uint32_t w, uint32_t h, const uint32_t* cells);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif

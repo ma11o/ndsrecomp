@@ -802,11 +802,92 @@ void decode_extended_line(const Unit& u, int engine, int bg, int y,
     }
 }
 
+// ---- Host-side extended text BG (mod ABI nds_bgext_*, docs/mod-hooks.md) --
+// A mod can replace what a text BG draws with host tiles keyed by a WORLD map
+// of 32-bit cells, lifting the 10-bit tile number of the VRAM screen entry.
+// The guest's own scroll (the latched BGxHOFS/VOFS) still positions the layer:
+// the ring position is unwrapped into world space with a per-frame origin hint
+// from the mod, so the hint only has to be within half a ring of the truth.
+// Off (the default) costs one mask test per decoded text line.
+struct BgExtState {
+    uint32_t scale = 1, tpx = 8, tile_count = 0;
+    std::vector<uint16_t> tiles;   // RGB555, bit15 = opaque
+    std::vector<uint32_t> map;     // map_w * map_h world cells
+    uint32_t map_w = 0, map_h = 0;
+    uint16_t bgcnt_value = 0, bgcnt_mask = 0;
+    std::atomic<int32_t> ox{0}, oy{0};
+};
+BgExtState g_bgext[2][4];
+// Written on the scheduler thread only, after a drain; workers see it through
+// the job publish (release/acquire).
+uint8_t g_bgext_mask[2] = {0, 0};
+
+inline int32_t ring_delta(int32_t d, uint32_t n) {
+    return static_cast<int32_t>((static_cast<uint32_t>(d) + n / 2u) &
+                                (n - 1u)) -
+           static_cast<int32_t>(n / 2u);
+}
+
+// Returns false when the latched BGCNT does not match the registered one, so
+// the caller falls back to the VRAM path (another screen reusing the BG).
+bool decode_bgext_line(const Unit& u, int engine, int bg, int y, BgLine& out) {
+    const BgExtState& e = g_bgext[engine][bg];
+    const uint16_t cnt = u.bgcnt[bg];
+    if ((cnt & e.bgcnt_mask) != (e.bgcnt_value & e.bgcnt_mask)) return false;
+    out.prio = static_cast<uint8_t>(cnt & 3u);
+    out.target = static_cast<uint8_t>(1u << bg);
+    out.order = static_cast<uint8_t>(bg + 1);
+    const uint32_t size = cnt >> 14;
+    const uint32_t rw = (size & 1u) ? 512u : 256u;
+    const uint32_t rh = (size & 2u) ? 512u : 256u;
+    const int32_t ox = e.ox.load(std::memory_order_relaxed);
+    const int32_t oy = e.oy.load(std::memory_order_relaxed) + y;
+    const int32_t ry = static_cast<int32_t>((u.bgy[bg] + y) & (rh - 1u));
+    const int32_t wy = oy + ring_delta(ry - oy, rh);
+    const int32_t rx = static_cast<int32_t>(u.bgx[bg] & (rw - 1u));
+    const int32_t wx0 = ox + ring_delta(rx - ox, rw);
+    if (wy < 0 || static_cast<uint32_t>(wy >> 3) >= e.map_h) {
+        out.color.fill(0u);
+        return true;
+    }
+    const uint32_t* const row = e.map.data() +
+        static_cast<size_t>(wy >> 3) * e.map_w;
+    const uint32_t s = e.scale, tpx = e.tpx;
+    const uint32_t ty = static_cast<uint32_t>(wy) & 7u;
+    int x = 0;
+    while (x < 256) {
+        const int32_t wx = wx0 + x;
+        const uint32_t tx = static_cast<uint32_t>(wx) & 7u;
+        const int run = std::min<int>(static_cast<int>(8u - tx), 256 - x);
+        const uint32_t cell =
+            (wx < 0 || static_cast<uint32_t>(wx >> 3) >= e.map_w)
+                ? 0xFFFFFFFFu : row[wx >> 3];
+        const uint32_t tile = cell & 0x00FFFFFFu;
+        if (cell == 0xFFFFFFFFu || tile >= e.tile_count) {
+            std::fill_n(out.color.data() + x, run, uint16_t{0});
+        } else {
+            const uint32_t r = (cell & (1u << 25)) ? 7u - ty : ty;
+            const uint16_t* const trow = e.tiles.data() +
+                static_cast<size_t>(tile) * tpx * tpx + r * s * tpx;
+            const bool hflip = (cell & (1u << 24)) != 0;
+            for (int k = 0; k < run; ++k) {
+                const uint32_t px = tx + static_cast<uint32_t>(k);
+                out.color[x + k] = trow[(hflip ? 7u - px : px) * s];
+            }
+        }
+        x += run;
+    }
+    return true;
+}
+
 void decode_bg_line(const Unit& u, int engine, int bg, int y,
                     const uint8_t* palette,
                     const NdsVramRendererView& vram, BgLine& out) {
     switch (bg_kind(u, bg)) {
         case BgKind::Text:
+            if ((g_bgext_mask[engine] & (1u << bg)) &&
+                decode_bgext_line(u, engine, bg, y, out))
+                break;
             decode_text_line(u, engine, bg, y, palette, vram, out);
             break;
         case BgKind::Affine:
@@ -2118,7 +2199,7 @@ std::atomic<uint32_t> nds_gpu2d_staged_captures{0};
 const char* nds_gpu2d_fence_cause_name(uint32_t index) {
     static const char* const kNames[NDS_GPU2D_FENCE_CAUSE_COUNT] = {
         "vram", "vramcnt", "palette", "oam", "frame", "present", "slots",
-        "capture"};
+        "capture", "bgext"};
     return index < NDS_GPU2D_FENCE_CAUSE_COUNT ? kNames[index] : "?";
 }
 
@@ -3169,4 +3250,73 @@ const char* nds_gpu2d_adaptive_fallback_name(uint32_t index) {
     };
     return index < NDS_GPU2D_ADAPTIVE_FALLBACK_COUNT ? kNames[index]
                                                      : "unknown";
+}
+
+// ---- Extended text BG (mod ABI, runner/src/mod_bgext.cpp) ----------------
+// All of these run on the scheduler (emulation) thread, from a mod hook.
+bool nds_gpu2d_bgext_set(int engine, int bg, const NdsGpu2dBgExt& d) {
+    if (engine < 0 || engine > 1 || bg < 0 || bg > 3) return false;
+    if (d.scale < 1u || d.scale > 8u || !d.tiles || !d.map || !d.map_w ||
+        !d.map_h || d.map_w > 65536u || d.map_h > 65536u)
+        return false;
+    nds_gpu2d_memory_fence(NDS_GPU2D_FENCE_BGEXT);
+    BgExtState& e = g_bgext[engine][bg];
+    e.scale = d.scale;
+    e.tpx = 8u * d.scale;
+    e.tile_count = d.tile_count;
+    e.tiles.assign(d.tiles, d.tiles + static_cast<size_t>(d.tile_count) *
+                                          e.tpx * e.tpx);
+    e.map_w = d.map_w;
+    e.map_h = d.map_h;
+    e.map.assign(d.map, d.map + static_cast<size_t>(d.map_w) * d.map_h);
+    e.bgcnt_value = d.bgcnt_value;
+    e.bgcnt_mask = d.bgcnt_mask;
+    g_bgext_mask[engine] |= static_cast<uint8_t>(1u << bg);
+    return true;
+}
+
+void nds_gpu2d_bgext_clear(int engine, int bg) {
+    if (engine < 0 || engine > 1 || bg < 0 || bg > 3) return;
+    if (!(g_bgext_mask[engine] & (1u << bg))) return;
+    nds_gpu2d_memory_fence(NDS_GPU2D_FENCE_BGEXT);
+    g_bgext_mask[engine] &= static_cast<uint8_t>(~(1u << bg));
+    BgExtState& e = g_bgext[engine][bg];
+    std::vector<uint16_t>().swap(e.tiles);
+    std::vector<uint32_t>().swap(e.map);
+    e.tile_count = e.map_w = e.map_h = 0;
+}
+
+bool nds_gpu2d_bgext_active(int engine, int bg) {
+    return engine >= 0 && engine <= 1 && bg >= 0 && bg <= 3 &&
+           (g_bgext_mask[engine] & (1u << bg)) != 0;
+}
+
+void nds_gpu2d_bgext_origin(int engine, int bg, int32_t x, int32_t y) {
+    if (engine < 0 || engine > 1 || bg < 0 || bg > 3) return;
+    g_bgext[engine][bg].ox.store(x, std::memory_order_relaxed);
+    g_bgext[engine][bg].oy.store(y, std::memory_order_relaxed);
+}
+
+bool nds_gpu2d_bgext_write_cells(int engine, int bg, uint32_t x, uint32_t y,
+                                 uint32_t w, uint32_t h,
+                                 const uint32_t* cells) {
+    if (!nds_gpu2d_bgext_active(engine, bg) || !cells) return false;
+    BgExtState& e = g_bgext[engine][bg];
+    if (x >= e.map_w || y >= e.map_h) return false;
+    const uint32_t cw = std::min(w, e.map_w - x);
+    const uint32_t ch = std::min(h, e.map_h - y);
+    // Skip the drain when nothing changes (the common per-frame case).
+    bool same = true;
+    for (uint32_t r = 0; r < ch && same; ++r)
+        same = std::memcmp(
+                   e.map.data() + static_cast<size_t>(y + r) * e.map_w + x,
+                   cells + static_cast<size_t>(r) * w,
+                   cw * sizeof(uint32_t)) == 0;
+    if (same) return true;
+    nds_gpu2d_memory_fence(NDS_GPU2D_FENCE_BGEXT);
+    for (uint32_t r = 0; r < ch; ++r)
+        std::memcpy(e.map.data() + static_cast<size_t>(y + r) * e.map_w + x,
+                    cells + static_cast<size_t>(r) * w,
+                    cw * sizeof(uint32_t));
+    return true;
 }

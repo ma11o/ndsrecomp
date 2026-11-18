@@ -174,6 +174,63 @@ Mods are compiled into the runner from a directory given at configure time
 libraries at runtime can come later; static linking keeps the first version
 free of platform loader differences.
 
+### Extended BG (host tiles over a world map)
+
+A text BG screen entry names a tile with 10 bits, so one layer can show at
+most 1024 distinct 8x8 tiles. Since the 2D engines are drawn by the CPU
+compositor (`gpu2d.cpp`), a mod can lift that limit for one BG without
+touching guest VRAM:
+
+```c
+typedef struct NdsBgExtDesc {
+    uint32_t scale;              /* tiles are (8*scale)^2 px; sampled at native res */
+    uint32_t tile_count;
+    const uint16_t* tiles;       /* RGB555, bit15 = opaque */
+    uint32_t map_w, map_h;       /* world size in 8x8 cells */
+    const uint32_t* map;         /* bits 0-23 tile, NDS_BGEXT_HFLIP/VFLIP, or NDS_BGEXT_EMPTY */
+    uint16_t bgcnt_value, bgcnt_mask;
+} NdsBgExtDesc;
+
+int  nds_bgext_set(int engine, int bg, const NdsBgExtDesc*);   /* copies; 0 = ok */
+void nds_bgext_clear(int engine, int bg);
+int  nds_bgext_active(int engine, int bg);
+void nds_bgext_origin(int engine, int bg, int32_t world_x, int32_t world_y);
+int  nds_bgext_write_cells(int engine, int bg, uint32_t x, uint32_t y,
+                           uint32_t w, uint32_t h, const uint32_t* cells);
+```
+
+- **Where it plugs in**: `decode_bg_line()`, the single entry every text BG
+  goes through (the plain compositor, the general/3D path and the wide HUD
+  path). With the BG's bit set in a per-engine mask, `decode_bgext_line()`
+  fills the same `BgLine` (15-bit colour + opaque bit) the VRAM decoder
+  would, so priority, windows, blending, OBJ and 3D ordering are untouched.
+  With no extended BG registered the cost is one mask test per text line,
+  and the VRAM path (the one compared against the oracle) is unchanged.
+- **Positioning**: the guest keeps scrolling the BG. Per line the latched
+  BGxHOFS/VOFS ring position (256/512 px) is unwrapped into world space
+  around the mod's origin hint (`world = hint + wrap(ring - hint)`), so the
+  hint only has to be within half a ring of the truth (128 px vertically for
+  a 256-high ring). This is what lets the hint come from a once-per-frame
+  hook while scanlines are rendered later on worker threads. It assumes the
+  game keeps ring ≡ world (mod ring size), which is how streamed tile maps
+  are normally written.
+- **Gate**: the layer draws from the host only while the line's latched
+  `(BGCNT & bgcnt_mask) == bgcnt_value`. A menu or another screen that reuses
+  the BG with a different BGCNT falls back to VRAM on that very line, with no
+  help from the mod. Mask out the priority bits if the mod changes them.
+- **Lifetime**: the mod sets it on entering the place it applies to and clears
+  it on leaving (both cheap; set copies the data). `write_cells` patches a
+  rectangle of the map (e.g. per-frame show/hide by depth) and skips the
+  drain when nothing changed.
+- **Threading**: all calls run on the emulation thread. `set`, `clear` and a
+  changing `write_cells` drain outstanding scanline jobs first (fence cause
+  `bgext`); the origin is a relaxed atomic and needs no drain.
+- **HD reuse**: `scale > 1` already accepts higher-resolution tiles; today
+  they are point-sampled at native resolution. An internal-resolution
+  presenter can later sample them at full density from the same world map.
+- Not handled: mosaic (ignored on an extended BG), affine/extended BGs,
+  savestates (the mod re-registers on its next frame hook).
+
 ### Timing and determinism
 
 Hook handlers consume no guest cycles. With no hook armed the machine must be

@@ -29,6 +29,7 @@ enum NdsGpu2dFenceCause : uint32_t {
     NDS_GPU2D_FENCE_PRESENT,
     NDS_GPU2D_FENCE_SLOTS,
     NDS_GPU2D_FENCE_CAPTURE,
+    NDS_GPU2D_FENCE_BGEXT,
     NDS_GPU2D_FENCE_CAUSE_COUNT,
 };
 const char* nds_gpu2d_fence_cause_name(uint32_t index);
@@ -259,3 +260,21 @@ struct NdsGpu2dProfile {
 };
 void nds_gpu2d_profile(NdsGpu2dProfile* out);
 void nds_gpu2d_profile_reset();
+
+// ---- Extended text BG (host tiles over a world map; mod ABI nds_bgext_*) --
+// See docs/mod-hooks.md "Extended BG". Scheduler thread only. Data is copied.
+struct NdsGpu2dBgExt {
+    uint32_t scale;            // tiles are (8*scale)^2 RGB555 pixels, bit15 = opaque
+    uint32_t tile_count;
+    const uint16_t* tiles;
+    uint32_t map_w, map_h;     // world cells (8x8 native pixels each)
+    const uint32_t* map;       // bits 0-23 tile, 24 hflip, 25 vflip; ~0 = empty
+    uint16_t bgcnt_value, bgcnt_mask;  // draw only while (BGCNT & mask) == value
+};
+bool nds_gpu2d_bgext_set(int engine, int bg, const NdsGpu2dBgExt& desc);
+void nds_gpu2d_bgext_clear(int engine, int bg);
+bool nds_gpu2d_bgext_active(int engine, int bg);
+void nds_gpu2d_bgext_origin(int engine, int bg, int32_t x, int32_t y);
+bool nds_gpu2d_bgext_write_cells(int engine, int bg, uint32_t x, uint32_t y,
+                                 uint32_t w, uint32_t h,
+                                 const uint32_t* cells);

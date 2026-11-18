@@ -552,6 +552,7 @@ endif()
 nds_add_runner(nds_runner
     src/runtime_arm.cpp
     src/mod_hooks.cpp
+    src/mod_bgext.cpp
     "${MOD_HOOK_BUILTIN_REGISTRY}"
     ${MOD_REGISTRY}
     ${NDS_MOD_SOURCES}
