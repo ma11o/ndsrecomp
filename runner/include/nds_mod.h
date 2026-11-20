@@ -97,6 +97,9 @@ int  nds_bgext_set(int engine, int bg, const NdsBgExtDesc* desc);  // 0 = ok
 void nds_bgext_clear(int engine, int bg);                         // back to VRAM
 int  nds_bgext_active(int engine, int bg);
 void nds_bgext_origin(int engine, int bg, int32_t world_x, int32_t world_y);
+// Screen lines [y0, y1) of this BG draw transparent (y0 >= y1 = none; reset by clear).
+// For a layer that must not cover a HUD the game draws below it (e.g. in 3D).
+void nds_bgext_hide_lines(int engine, int bg, int32_t y0, int32_t y1);
 // Overwrite a w x h rectangle of map cells at (x, y) (clipped to the map).
 // Cheap when nothing changes; otherwise waits for queued scanlines first.
 int  nds_bgext_write_cells(int engine, int bg, uint32_t x, uint32_t y,

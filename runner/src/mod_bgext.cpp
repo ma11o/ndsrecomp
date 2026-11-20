@@ -30,6 +30,10 @@ void nds_bgext_origin(int engine, int bg, int32_t x, int32_t y) {
     nds_gpu2d_bgext_origin(engine, bg, x, y);
 }
 
+void nds_bgext_hide_lines(int engine, int bg, int32_t y0, int32_t y1) {
+    nds_gpu2d_bgext_hide_lines(engine, bg, y0, y1);
+}
+
 int nds_bgext_write_cells(int engine, int bg, uint32_t x, uint32_t y,
                           uint32_t w, uint32_t h, const uint32_t* cells) {
     return nds_gpu2d_bgext_write_cells(engine, bg, x, y, w, h, cells) ? 0 : 1;

@@ -195,9 +195,17 @@ int  nds_bgext_set(int engine, int bg, const NdsBgExtDesc*);   /* copies; 0 = ok
 void nds_bgext_clear(int engine, int bg);
 int  nds_bgext_active(int engine, int bg);
 void nds_bgext_origin(int engine, int bg, int32_t world_x, int32_t world_y);
+void nds_bgext_hide_lines(int engine, int bg, int32_t y0, int32_t y1);
 int  nds_bgext_write_cells(int engine, int bg, uint32_t x, uint32_t y,
                            uint32_t w, uint32_t h, const uint32_t* cells);
 ```
+
+- **Hidden lines**: `nds_bgext_hide_lines(engine, bg, y0, y1)` makes screen
+  lines `[y0, y1)` of the extended BG transparent (`y0 >= y1` = none; reset
+  by `clear`). Use it when a raised-priority layer would cover a HUD the game
+  draws behind it, e.g. a 3D status bar: unlike the DS windows it does not
+  fight the game's own WININ/WINOUT/DISPCNT writes.  Changing the range
+  drains queued scanlines first; repeating the same range is free.
 
 - **Where it plugs in**: `decode_bg_line()`, the single entry every text BG
   goes through (the plain compositor, the general/3D path and the wide HUD

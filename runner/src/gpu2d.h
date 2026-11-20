@@ -275,6 +275,7 @@ bool nds_gpu2d_bgext_set(int engine, int bg, const NdsGpu2dBgExt& desc);
 void nds_gpu2d_bgext_clear(int engine, int bg);
 bool nds_gpu2d_bgext_active(int engine, int bg);
 void nds_gpu2d_bgext_origin(int engine, int bg, int32_t x, int32_t y);
+void nds_gpu2d_bgext_hide_lines(int engine, int bg, int32_t y0, int32_t y1);
 bool nds_gpu2d_bgext_write_cells(int engine, int bg, uint32_t x, uint32_t y,
                                  uint32_t w, uint32_t h,
                                  const uint32_t* cells);

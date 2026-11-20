@@ -816,6 +816,8 @@ struct BgExtState {
     uint32_t map_w = 0, map_h = 0;
     uint16_t bgcnt_value = 0, bgcnt_mask = 0;
     std::atomic<int32_t> ox{0}, oy{0};
+    // Screen lines [hide0, hide1) draw transparent (e.g. under a 3D HUD).
+    std::atomic<int32_t> hide0{0}, hide1{0};
 };
 BgExtState g_bgext[2][4];
 // Written on the scheduler thread only, after a drain; workers see it through
@@ -837,6 +839,11 @@ bool decode_bgext_line(const Unit& u, int engine, int bg, int y, BgLine& out) {
     out.prio = static_cast<uint8_t>(cnt & 3u);
     out.target = static_cast<uint8_t>(1u << bg);
     out.order = static_cast<uint8_t>(bg + 1);
+    if (y >= e.hide0.load(std::memory_order_relaxed) &&
+        y < e.hide1.load(std::memory_order_relaxed)) {
+        out.color.fill(0u);
+        return true;
+    }
     const uint32_t size = cnt >> 14;
     const uint32_t rw = (size & 1u) ? 512u : 256u;
     const uint32_t rh = (size & 2u) ? 512u : 256u;
@@ -3284,6 +3291,8 @@ void nds_gpu2d_bgext_clear(int engine, int bg) {
     std::vector<uint16_t>().swap(e.tiles);
     std::vector<uint32_t>().swap(e.map);
     e.tile_count = e.map_w = e.map_h = 0;
+    e.hide0.store(0, std::memory_order_relaxed);
+    e.hide1.store(0, std::memory_order_relaxed);
 }
 
 bool nds_gpu2d_bgext_active(int engine, int bg) {
@@ -3295,6 +3304,17 @@ void nds_gpu2d_bgext_origin(int engine, int bg, int32_t x, int32_t y) {
     if (engine < 0 || engine > 1 || bg < 0 || bg > 3) return;
     g_bgext[engine][bg].ox.store(x, std::memory_order_relaxed);
     g_bgext[engine][bg].oy.store(y, std::memory_order_relaxed);
+}
+
+void nds_gpu2d_bgext_hide_lines(int engine, int bg, int32_t y0, int32_t y1) {
+    if (engine < 0 || engine > 1 || bg < 0 || bg > 3) return;
+    BgExtState& e = g_bgext[engine][bg];
+    if (e.hide0.load(std::memory_order_relaxed) == y0 &&
+        e.hide1.load(std::memory_order_relaxed) == y1)
+        return;
+    nds_gpu2d_memory_fence(NDS_GPU2D_FENCE_BGEXT);
+    e.hide0.store(y0, std::memory_order_relaxed);
+    e.hide1.store(y1, std::memory_order_relaxed);
 }
 
 bool nds_gpu2d_bgext_write_cells(int engine, int bg, uint32_t x, uint32_t y,
