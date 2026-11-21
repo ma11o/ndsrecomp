@@ -23,6 +23,22 @@
 #include "vram.h"
 #include "emu_profile.h"
 
+// nds_mod_set_additive_3d (nds_mod.h). Read by compose() here and by the
+// melonDS soft/compute 3D renderers (translucent plot). -1 / 0 = off.
+extern "C" {
+int nds_additive_poly_id = -1;
+int nds_additive_alpha5 = 0;
+}
+extern "C" void nds_mod_set_additive_3d(int poly_id, int alpha5) {
+    if (poly_id < 0 || poly_id > 63 || alpha5 < 1 || alpha5 > 30) {
+        nds_additive_poly_id = -1;
+        nds_additive_alpha5 = 0;
+        return;
+    }
+    nds_additive_poly_id = poly_id;
+    nds_additive_alpha5 = alpha5;
+}
+
 namespace {
 
 struct Unit {
@@ -1101,6 +1117,18 @@ uint32_t compose(const Unit& u, const Pixel& top, const Pixel& below,
                  bool effects_enabled = true) {
     uint32_t c=top.color;
     const uint16_t target2=static_cast<uint16_t>(below.target)<<8;
+    if (top.alpha5 && static_cast<int>(top.alpha5) == nds_additive_alpha5) {
+        // nds_mod_set_additive_3d: an additive 3D pixel with nothing 3D behind
+        // it is added onto the 2D layer below (not DS hardware).
+        const uint32_t k = top.alpha5 + 1u;
+        uint32_t out = 0;
+        for (int sh = 0; sh <= 16; sh += 8) {
+            const uint32_t v = ((((c >> sh) & 0x3Fu) * k) >> 5) +
+                               ((below.color >> sh) & 0x3Fu);
+            out |= std::min<uint32_t>(v, 0x3Fu) << sh;
+        }
+        return out;
+    }
     if (top.alpha5) {
         // 3D layer on top: whenever the pixel behind is a BLDCNT second
         // target, per-pixel 5-bit blending is forced regardless of the

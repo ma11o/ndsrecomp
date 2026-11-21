@@ -24,6 +24,9 @@
 #include "NDS.h"
 #include "GPU.h"
 
+// runner (gpu2d.cpp): nds_mod_set_additive_3d
+extern "C" int nds_additive_poly_id;
+
 namespace melonDS
 {
 
@@ -598,6 +601,25 @@ void SoftRenderer::PlotTranslucentPixel(const GPU3D& gpu3d, u32 pixeladdr, u32 c
     if (!(dstattr & (1<<15)))
         attr &= ~(1<<15);
 
+    if (nds_additive_poly_id >= 0 && !shadow &&
+        ((polyattr >> 24) & 0x3F) == (u32)nds_additive_poly_id)
+    {
+        // runner: nds_mod_set_additive_3d (not DS hardware) -- add instead of blend
+        u32 dst = ColorBuffer[pixeladdr];
+        u32 dstalpha = dst >> 24;
+        u32 srcalpha = color >> 24;
+        if (dstalpha != 0)
+        {
+            u32 k = srcalpha + 1, out = 0;
+            for (int sh = 0; sh <= 16; sh += 8)
+            {
+                u32 v = ((((color >> sh) & 0x3F) * k) >> 5) + ((dst >> sh) & 0x3F);
+                out |= (v > 0x3F ? 0x3F : v) << sh;
+            }
+            color = out | ((srcalpha > dstalpha ? srcalpha : dstalpha) << 24);
+        }
+    }
+    else
     color = AlphaBlend(gpu3d, color, ColorBuffer[pixeladdr], color>>24);
 
     if (z != -1)

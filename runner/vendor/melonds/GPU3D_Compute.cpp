@@ -25,6 +25,9 @@
 
 #include "GPU3D_Compute_shaders.h"
 
+// runner (gpu2d.cpp): nds_mod_set_additive_3d
+extern "C" int nds_additive_poly_id;
+
 namespace melonDS
 {
 
@@ -885,6 +888,10 @@ void ComputeRenderer::RenderFrame(GPU& gpu)
 
     MetaUniform meta;
     meta.DispCnt = gpu.GPU3D.RenderDispCnt;
+    // runner: nds_mod_set_additive_3d -- additive polygon ID + 1 in bits 16..22
+    // (DISP3DCNT itself only uses bits 0..14; the shaders mask what they read)
+    if (nds_additive_poly_id >= 0)
+        meta.DispCnt |= (u32)(nds_additive_poly_id + 1) << 16;
     meta.NumPolygons = gpu.GPU3D.RenderNumPolygons;
     meta.NumVariants = numVariants;
     meta.AlphaRef = gpu.GPU3D.RenderAlphaRef;

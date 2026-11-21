@@ -85,6 +85,17 @@ typedef struct NdsExtraRamStats {
 int  nds_mod_extra_ram(uint32_t base, uint32_t size);
 void nds_mod_extra_ram_stats(NdsExtraRamStats* out);
 
+// ---- Additive 3D polygons (not DS hardware) ---------------------------------
+// The DS has no additive blending. A mod that wants a PC-style "add" glow draws
+// those polygons translucent with polygon ID `poly_id` and alpha `alpha5`
+// (1..30). Their pixels are then added (saturating, src * (alpha5+1)/32 + dst)
+// instead of alpha-blended: in the 3D renderer onto the 3D pixel behind (soft
+// and compute), and in the 2D compositor onto the layer below when the 3D pixel
+// keeps alpha `alpha5` (nothing 3D behind it). poly_id < 0 = off (default).
+// Other polygons with the same ID / 3D pixels with the same alpha are affected
+// too, so pick values the game does not use.
+void nds_mod_set_additive_3d(int poly_id, int alpha5);
+
 // ---- Extended BG (host tiles over a world map) -----------------------------
 // Replace what a TEXT BG of one 2D engine draws with host-side tiles looked up
 // through a 32-bit world map, so a layer is no longer limited to the 1024

@@ -1279,7 +1279,17 @@ void PlotTranslucent(inout uint color, inout uint depth, inout uint attr, bool i
         uint dstA = color & 0x1F000000U;
 
         uint alpha = (srcA >> 24) + 1;
-        if (dstA != 0)
+        // runner: nds_mod_set_additive_3d (polygon ID + 1 in DispCnt bits 16..22)
+        uint addId = (DispCnt >> 16) & 0x7FU;
+        if (dstA != 0 && !isShadow && addId != 0U && ((srcAttr >> 24) & 0x3FU) == addId - 1U)
+        {
+            uvec3 s = (uvec3(tileColor, tileColor >> 8, tileColor >> 16) & 0x3FU) * alpha >> 5;
+            uvec3 d = uvec3(color, color >> 8, color >> 16) & 0x3FU;
+            uvec3 o = min(s + d, uvec3(0x3FU));
+            srcRB = o.x | (o.z << 16);
+            srcG = o.y << 8;
+        }
+        else if (dstA != 0)
         {
             srcRB = ((srcRB * alpha) + (dstRB * (32-alpha))) >> 5;
             srcG = ((srcG * alpha) + (dstG * (32-alpha))) >> 5;
