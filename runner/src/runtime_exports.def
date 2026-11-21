@@ -34,6 +34,8 @@ EXPORTS
     g_busf_main DATA
     g_busf_wram_hi DATA
     g_busf_wram_lo DATA
+    g_busf_xram_base DATA
+    g_busf_xram_size DATA
     g_cp15_timing_generation DATA
     g_cpu DATA
     g_insn_count DATA

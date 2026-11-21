@@ -22,6 +22,7 @@
 
 #include "state.h"
 #include "savestate.h"
+#include "nds_mod.h"
 #include "runtime_arm.h"
 #include "io.h"
 #include "mem_timing_profile.h"
@@ -146,6 +147,14 @@ std::vector<uint8_t> g_shared_wram;  // 32 KB shared WRAM
 std::vector<uint8_t> g_arm7_wram;    // 64 KB ARM7-only WRAM
 std::vector<uint8_t> g_arm9_bios;    // 4 KB
 std::vector<uint8_t> g_arm7_bios;    // 16 KB
+
+// Runner-only extra RAM over part of the main-RAM mirror (nds_mod_extra_ram).
+// Not hardware: a mod asks for it so it can keep big tables outside the
+// guest's 4 MB. Not cleared by bus_init (the mod fills it once) and not part
+// of savestates. No Tier-3 provenance (never executed). Every guest access
+// is counted so a mod can prove the game itself never touches the range.
+std::vector<uint8_t> g_xram;
+NdsExtraRamStats g_xram_stats = {};
 
 // Tier-3 is permitted only for guest-materialized code. Track writes by
 // physical backing page so mirrored virtual addresses and the two CPU views
@@ -329,7 +338,16 @@ void watch_push(uint8_t write, uint8_t width, uint32_t addr, uint32_t value) {
     if (g_watch_count < kWatchSize) ++g_watch_count;
 }
 
+inline void xram_note(uint8_t write, uint32_t addr) {
+    if (addr - g_busf_xram_base >= g_busf_xram_size || g_bus_mod_access) return;
+    const int cpu = g_nds_active == NDS_ARM7 ? 1 : 0;
+    if (write) ++g_xram_stats.writes[cpu]; else ++g_xram_stats.reads[cpu];
+    g_xram_stats.last_pc[cpu] = g_cpu.R[15];
+    g_xram_stats.last_addr[cpu] = addr;
+}
+
 inline void ring_push(uint8_t write, uint8_t width, uint32_t addr, uint32_t value) {
+    xram_note(write, addr);
     BusEvent& e = g_ring[g_ring_w];
     e.seq = ++g_ring_seq;
     e.cpu = static_cast<uint8_t>(g_nds_active);
@@ -366,6 +384,12 @@ uint8_t* resolve(uint32_t addr, uint32_t len) {
         }
     }
 
+    // Extra RAM (runner-only, over a main-RAM mirror). An access that
+    // straddles its end is refused rather than split.
+    if (addr - g_busf_xram_base < g_busf_xram_size) {
+        const uint32_t o = addr - g_busf_xram_base;
+        return o + len <= g_xram.size() ? g_xram.data() + o : nullptr;
+    }
     // Main RAM: 0x02000000-0x02FFFFFF, mirrored every 4 MB.
     if (addr >= 0x02000000u && addr < 0x03000000u) {
         uint32_t o = addr & 0x003FFFFFu;
@@ -510,6 +534,8 @@ NdsBusFastWin g_busf_dtcm = {};
 uint32_t g_busf_itcm_limit = 0;
 uint32_t g_busf_dtcm_base = 0;
 uint32_t g_busf_dtcm_limit = 0;
+uint32_t g_busf_xram_base = 0;
+uint32_t g_busf_xram_size = 0;
 // TCM placement as the DATA-TIMING model sees it (beads-yjp.70 phase 2 B).
 // Deliberately NOT the g_busf_* window bounds above: those are clamped to
 // the physically allocated backing (DTCM 16 KiB) because they serve bytes,
@@ -619,6 +645,28 @@ void bus_dump_access_ring(uint32_t max_entries) {
                      e.cpu == 0 ? '9' : '7', e.write ? "W" : "R",
                      e.width, e.addr, e.value);
     }
+}
+
+int g_bus_mod_access = 0;   // >0 while nds_mod_read*/write* run (not counted)
+
+extern "C" int nds_mod_extra_ram(uint32_t base, uint32_t size) {
+    // Must lie inside the main-RAM mirror 0x02400000..0x027DFFFF (the real
+    // 4 MB, DTCM's usual 0x027E0000 and the shared 0x027FF000 page stay as
+    // they are), 4 KiB aligned, and be requested at most once.
+    if (size == 0u || (base & 0xFFFu) || (size & 0xFFFu) ||
+        base < 0x02400000u || size > 0x027E0000u - base)
+        return 1;
+    if (g_busf_xram_size) return base == g_busf_xram_base &&
+                                 size == g_busf_xram_size ? 0 : 2;
+    g_xram.assign(size, 0);
+    g_xram_stats = {};
+    g_busf_xram_base = base;
+    g_busf_xram_size = size;
+    return 0;
+}
+
+extern "C" void nds_mod_extra_ram_stats(NdsExtraRamStats* out) {
+    if (out) *out = g_xram_stats;
 }
 
 bool bus_get_region(const char* name, BusRegion* out) {

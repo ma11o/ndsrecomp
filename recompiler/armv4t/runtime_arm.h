@@ -291,6 +291,11 @@ extern NdsBusFastWin g_busf_dtcm;        // ARM9 DTCM (non-mirrored window)
 extern uint32_t g_busf_itcm_limit;       // virtual span; 0 = disabled
 extern uint32_t g_busf_dtcm_base;
 extern uint32_t g_busf_dtcm_limit;       // min(virtual size, 16 KiB); 0 = off
+// Runner-only extra RAM laid over part of the main-RAM mirror (mods,
+// nds_mod_extra_ram). Accesses there take the slow path (resolve serves the
+// extra backing). Size 0 (default) = off: the mirror behaves as hardware.
+extern uint32_t g_busf_xram_base;
+extern uint32_t g_busf_xram_size;
 
 // Classify an address into a fast window, mirroring resolve()'s region
 // order exactly (ARM9: ITCM, then DTCM, then the shared map). Returns
@@ -309,6 +314,7 @@ static inline const NdsBusFastWin* nds_busf_classify(uint32_t addr,
         }
     }
     if (addr - 0x02000000u < 0x01000000u) {
+        if (addr - g_busf_xram_base < g_busf_xram_size) return 0;
         *off = addr & g_busf_main.mask;
         return &g_busf_main;
     }

@@ -176,16 +176,22 @@ int nds_hook_leave(const char* bank, uint32_t addr,
     return 0;
 }
 
-uint32_t nds_mod_read32(NdsHookCtx*, uint32_t addr) { return bus_read_u32(addr); }
-uint16_t nds_mod_read16(NdsHookCtx*, uint32_t addr) { return bus_read_u16(addr); }
-uint8_t  nds_mod_read8 (NdsHookCtx*, uint32_t addr) { return bus_read_u8(addr); }
+extern int g_bus_mod_access;   // bus.cpp
+// g_bus_mod_access keeps a mod's own accesses out of the extra-RAM counters.
+namespace { struct ModAccess { ModAccess() { ++g_bus_mod_access; } ~ModAccess() { --g_bus_mod_access; } }; }
+uint32_t nds_mod_read32(NdsHookCtx*, uint32_t addr) { ModAccess m; return bus_read_u32(addr); }
+uint16_t nds_mod_read16(NdsHookCtx*, uint32_t addr) { ModAccess m; return bus_read_u16(addr); }
+uint8_t  nds_mod_read8 (NdsHookCtx*, uint32_t addr) { ModAccess m; return bus_read_u8(addr); }
 void nds_mod_write32(NdsHookCtx*, uint32_t addr, uint32_t value) {
+    ModAccess m;
     bus_write_u32(addr, value);
 }
 void nds_mod_write16(NdsHookCtx*, uint32_t addr, uint16_t value) {
+    ModAccess m;
     bus_write_u16(addr, value);
 }
 void nds_mod_write8(NdsHookCtx*, uint32_t addr, uint8_t value) {
+    ModAccess m;
     bus_write_u8(addr, value);
 }
 

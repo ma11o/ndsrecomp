@@ -69,6 +69,22 @@ void nds_mod_write32(NdsHookCtx* ctx, uint32_t addr, uint32_t value);
 void nds_mod_write16(NdsHookCtx* ctx, uint32_t addr, uint16_t value);
 void nds_mod_write8 (NdsHookCtx* ctx, uint32_t addr, uint8_t value);
 
+// ---- Extra RAM (runner-only) -------------------------------------------------
+// Lay `size` bytes of real, zeroed RAM over part of the main-RAM mirror
+// [base, base+size) so a mod can keep tables bigger than the free space in
+// the guest's 4 MB (and point the game's literal pools at them). NOT what
+// hardware does: pick a range the game never touches -- check with
+// nds_mod_extra_ram_stats, which counts every guest (non-mod) access there.
+// base/size 4 KiB aligned, inside 0x02400000..0x027DFFFF; call once, from
+// nds_mod_init_* or a hook. The contents survive resets and are not in
+// savestates (rebuild them from the mod). Returns 0 = ok.
+typedef struct NdsExtraRamStats {
+    uint64_t reads[2], writes[2];   // [0] ARM9, [1] ARM7; guest accesses only
+    uint32_t last_pc[2], last_addr[2];
+} NdsExtraRamStats;
+int  nds_mod_extra_ram(uint32_t base, uint32_t size);
+void nds_mod_extra_ram_stats(NdsExtraRamStats* out);
+
 // ---- Extended BG (host tiles over a world map) -----------------------------
 // Replace what a TEXT BG of one 2D engine draws with host-side tiles looked up
 // through a 32-bit world map, so a layer is no longer limited to the 1024

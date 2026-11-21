@@ -239,6 +239,31 @@ int  nds_bgext_write_cells(int engine, int bg, uint32_t x, uint32_t y,
 - Not handled: mosaic (ignored on an extended BG), affine/extended BGs,
   savestates (the mod re-registers on its next frame hook).
 
+### Extra RAM (runner-only, over a main-RAM mirror)
+
+`nds_mod_extra_ram(base, size)` lays `size` bytes of real, zeroed RAM over
+`[base, base+size)` inside the main-RAM mirror `0x02400000..0x027DFFFF`, so a
+mod can keep a table bigger than the free space in the guest's 4 MB and point
+the game's literal pools at it (Red Stone: a 16 x 25 skill table, 99,200 B,
+at `0x02600000`). This is **not hardware**: on a DS that range aliases the
+first 4 MB.
+
+- **Bus**: the inline fast path (`nds_busf_classify`) sends the range to the
+  slow path (one compare against `g_busf_xram_base/size`), and `resolve()`
+  serves the extra backing there. With no extra RAM requested (size 0, the
+  default) every path is unchanged; verification builds never request it.
+  The header change means generated banks must be recompiled once.
+- **Proof the game does not use it**: every guest access to the range is
+  counted (`nds_mod_extra_ram_stats`, debug port `{"cmd":"xram_stats"}`:
+  reads/writes per CPU and the last pc/address). A mod's own
+  `nds_mod_read*/write*` are not counted. Request the RAM without redirecting
+  anything first; the counters must stay 0 across the game's scenes.
+- **Lifetime**: base/size 4 KiB aligned, requested once (from
+  `nds_mod_init_*`). The contents survive resets, are not in savestates and
+  carry no Tier-3 provenance (never execute from it). Rebuild it from the mod.
+- **Ports**: Android shares bus.cpp, so the same call works there (the
+  allocation is 128 KiB of heap).
+
 ### Timing and determinism
 
 Hook handlers consume no guest cycles. With no hook armed the machine must be

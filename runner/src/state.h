@@ -122,6 +122,8 @@ struct BusRegion {
     uint32_t len;
 };
 bool bus_get_region(const char* name, BusRegion* out);
+// >0 while a mod's nds_mod_read*/write* runs (kept out of the extra-RAM counters).
+extern int g_bus_mod_access;
 uint8_t bus_debug_read8(int cpu, uint32_t addr);
 // ARM7-owned hardware bus masters (currently the SPU fetch/capture engines)
 // access memory outside a guest instruction. These helpers select the ARM7

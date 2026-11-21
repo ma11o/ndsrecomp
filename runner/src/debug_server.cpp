@@ -18,6 +18,7 @@
 
 #include "scheduler.h"
 #include "state.h"
+#include "nds_mod.h"
 #include "io.h"
 #include "frontend.h"
 #include "gpu2d.h"
@@ -1809,6 +1810,19 @@ std::string handle(const std::string& line) {
         std::snprintf(buf, sizeof(buf), "{\"value\":%u}",
             nds_io_debug_read(cpu == 7 ? 7 : 9, addr, width));
         return buf;
+    }
+
+    if (cmd == "xram_stats") {   // runner-only extra RAM (nds_mod_extra_ram): guest accesses
+        NdsExtraRamStats st;
+        nds_mod_extra_ram_stats(&st);
+        char b[320];
+        std::snprintf(b, sizeof(b),
+            "{\"reads9\":%llu,\"writes9\":%llu,\"reads7\":%llu,\"writes7\":%llu,"
+            "\"last_pc9\":%u,\"last_addr9\":%u,\"last_pc7\":%u,\"last_addr7\":%u}",
+            (unsigned long long)st.reads[0], (unsigned long long)st.writes[0],
+            (unsigned long long)st.reads[1], (unsigned long long)st.writes[1],
+            st.last_pc[0], st.last_addr[0], st.last_pc[1], st.last_addr[1]);
+        return b;
     }
 
     if (cmd == "watch") {
