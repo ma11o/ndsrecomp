@@ -96,6 +96,34 @@ void nds_mod_extra_ram_stats(NdsExtraRamStats* out);
 // too, so pick values the game does not use.
 void nds_mod_set_additive_3d(int poly_id, int alpha5);
 
+// ---- Host-drawn effects (not DS hardware) ----------------------------------
+// The runner draws RGBA8 frame strips over the finished composite of a 2D
+// engine's line (after BG/OBJ/3D and color effects, before master brightness),
+// at WORLD positions: screen = world - origin, where the mod passes the world
+// pixel at screen (0,0) every frame (nds_fx_origin). Nothing goes through guest
+// RAM/VRAM, so there is no size or colour limit. See docs/mod-hooks.md
+// "Effects". Call from a hook (the emulation thread). Data is copied.
+//   ADD   (default): dst + rgb * a/255 per channel, saturating (PC "light").
+//   ALPHA          : dst * (1 - a) + rgb * a.
+// The clock is the runner's frame counter (nds_fx_frame); a spawned effect
+// shows frame (now - start) / ticks and is dropped after the last one.
+#define NDS_FX_ALPHA (1u << 0)
+#define NDS_FX_HFLIP (1u << 1)
+typedef struct NdsFxSheetDesc {
+    uint32_t        w, h, frames;  // each frame w x h; frames stacked top to bottom
+    int32_t         cx, cy;        // anchor inside a frame (lands on the world point)
+    const uint32_t* rgba;          // frames*h*w, 0xAABBGGRR (straight alpha)
+} NdsFxSheetDesc;
+int  nds_fx_sheet(const NdsFxSheetDesc* desc);      // sheet id >= 0, or -1
+// gain 0..256 scales a (256 = as stored). delay = frames before the first one.
+int  nds_fx_spawn(int engine, int sheet, int32_t world_x, int32_t world_y,
+                  uint32_t delay, uint32_t ticks, uint32_t flags, uint32_t gain);  // 0 = ok
+void nds_fx_origin(int engine, int32_t world_x, int32_t world_y);
+// Screen lines [y0, y1) get no effects (e.g. a HUD drawn in the same 3D layer).
+void nds_fx_clip_lines(int engine, int32_t y0, int32_t y1);
+void nds_fx_clear(int engine);
+uint32_t nds_fx_frame(int engine);
+
 // ---- Extended BG (host tiles over a world map) -----------------------------
 // Replace what a TEXT BG of one 2D engine draws with host-side tiles looked up
 // through a 32-bit world map, so a layer is no longer limited to the 1024

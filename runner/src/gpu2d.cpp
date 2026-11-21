@@ -22,6 +22,7 @@
 #include "title_patches.h"
 #include "vram.h"
 #include "emu_profile.h"
+#include "../include/nds_mod.h"   // NdsFxSheetDesc, NDS_FX_* (mod ABI nds_fx_*)
 
 // nds_mod_set_additive_3d (nds_mod.h). Read by compose() here and by the
 // melonDS soft/compute 3D renderers (translucent plot). -1 / 0 = off.
@@ -63,6 +64,10 @@ struct Unit {
     // frame; the enable bit auto-clears at VBlank only if it latched
     // (melonDS Unit::CaptureLatch).
     bool capture_latch = false;
+    // nds_fx_* (mod ABI): frame clock and the world pixel at screen (0,0),
+    // latched with the unit so a line draws with the values of its frame.
+    uint32_t fx_frame = 0;
+    int32_t fx_ox = 0, fx_oy = 0;
 };
 
 NdsGpu2dUnitSaveState export_unit(const Unit& unit) {
@@ -925,6 +930,64 @@ void decode_bg_line(const Unit& u, int engine, int bg, int y,
     }
 }
 
+// ---- Host-drawn effects (mod ABI nds_fx_*, docs/mod-hooks.md "Effects") ----
+// A mod registers RGBA8 frame strips and spawns them at WORLD positions; the
+// runner draws them over the finished composite of a line (before master
+// brightness), added (PC "light") or alpha-blended. No guest VRAM/RAM is used,
+// so there is no size limit -- NOT what DS hardware can do. Lines with no
+// spawned effect on the engine cost one count test (the parity path is
+// unchanged while nothing is spawned).
+struct FxSheet {
+    uint32_t w = 0, h = 0, frames = 0;
+    int32_t cx = 0, cy = 0;          // anchor inside a frame (lands on the world point)
+    std::vector<uint32_t> px;        // frames * h * w, 0xAABBGGRR (straight alpha)
+};
+struct FxInst {
+    uint32_t sheet = 0, start = 0, ticks = 1, flags = 0, gain = 256;
+    int32_t wx = 0, wy = 0;
+};
+// Changed on the scheduler thread only, after a fence; workers read them.
+std::vector<FxSheet> g_fx_sheets;
+std::vector<FxInst> g_fx[2];
+size_t g_fx_count[2] = {0, 0};
+int32_t g_fx_clip0[2] = {0, 0}, g_fx_clip1[2] = {0, 0};
+
+void fx_draw_line(const Unit& u, int engine, int y, uint32_t* out6) {
+    if (y >= g_fx_clip0[engine] && y < g_fx_clip1[engine]) return;
+    for (const FxInst& f : g_fx[engine]) {
+        if (u.fx_frame < f.start) continue;
+        const FxSheet& s = g_fx_sheets[f.sheet];
+        const uint32_t fi = (u.fx_frame - f.start) / f.ticks;
+        if (fi >= s.frames) continue;
+        const int32_t row = y - (f.wy - s.cy - u.fx_oy);
+        if (row < 0 || row >= static_cast<int32_t>(s.h)) continue;
+        const bool hflip = (f.flags & NDS_FX_HFLIP) != 0;
+        const int32_t left = f.wx - (hflip ? static_cast<int32_t>(s.w) - 1 - s.cx
+                                           : s.cx) - u.fx_ox;
+        const int32_t x0 = std::max<int32_t>(0, left);
+        const int32_t x1 = std::min<int32_t>(256, left + static_cast<int32_t>(s.w));
+        const uint32_t* const src = s.px.data() +
+            (static_cast<size_t>(fi) * s.h + static_cast<size_t>(row)) * s.w;
+        const bool add = (f.flags & NDS_FX_ALPHA) == 0;
+        for (int32_t x = x0; x < x1; ++x) {
+            const int32_t k = x - left;
+            const uint32_t c = src[hflip ? static_cast<int32_t>(s.w) - 1 - k : k];
+            const uint32_t a = ((c >> 24) * f.gain) >> 8;   // 0..255
+            if (!a) continue;
+            uint32_t o = out6[x], r = 0;
+            for (int ch = 0; ch < 3; ++ch) {
+                const uint32_t d = (o >> (ch * 8)) & 0x3Fu;
+                const uint32_t v8 = (c >> (ch * 8)) & 0xFFu;
+                uint32_t v;
+                if (add) v = d + ((v8 * a + 255u * 2u) / (255u * 4u));
+                else     v = (d * (255u - a) + (v8 >> 2) * a + 127u) / 255u;
+                r |= std::min<uint32_t>(v, 0x3Fu) << (ch * 8);
+            }
+            out6[x] = r;
+        }
+    }
+}
+
 void put_obj(Pixel* line, int width, int x, const Pixel& p) {
     if (x < 0 || x >= width || !p.valid) return;
     // OAM index is resolved by visiting entries from 127 down to 0: an equal
@@ -1288,6 +1351,7 @@ void compose_line6(int engine, int y, const Unit& u, const uint8_t* palette,
         if (obj[x].valid && (window_mask & 0x10u)) push(obj[x]);
         out[x] = compose(u, top, below, (window_mask & 0x20u) != 0u);
     }
+    if (g_fx_count[engine]) fx_draw_line(u, engine, y, out);
 }
 
 // DISPCAPCNT capture (engine A), mirroring melonDS SoftRenderer::DoCapture:
@@ -1433,7 +1497,7 @@ void render_engine_line(LineJob& job, int engine, LineScratch& sc) {
     const bool cap = engine == 0 && job.cap;
     const bool bg0_3d = engine == 0 && job.bg0_3d;
 
-    if (line_general_path(u, engine, bg0_3d, cap)) {
+    if (line_general_path(u, engine, bg0_3d, cap) || g_fx_count[engine]) {
         // General path: mirror melonDS DrawScanline ordering — composite
         // (when the display or capture consumes it), display-mode mux,
         // capture, master brightness on every mode except screen-off.
@@ -2162,6 +2226,7 @@ void band_pool_reset_stats();
 void nds_gpu2d_reset(){
     drain_pool(NDS_GPU2D_FENCE_FRAME);
     g_unit={};
+    for (int e = 0; e < 2; ++e) { g_fx[e].clear(); g_fx_count[e] = 0; }
     g_front = 0;
     g_direct_frame_active = false;
     g_direct_present_frame_active = false;
@@ -2313,6 +2378,7 @@ bool gpu2d_savestate_import(const NdsGpu2dSaveState& in,
     drain_pool(NDS_GPU2D_FENCE_FRAME);
     g_unit[0] = import_unit(in.unit[0]);
     g_unit[1] = import_unit(in.unit[1]);
+    for (int e = 0; e < 2; ++e) { g_fx[e].clear(); g_fx_count[e] = 0; }   // nds_fx_* (clock restarts)
     size_t pos = 0;
     for (auto& buffers : g_fb) {
         for (auto& frame : buffers) {
@@ -2475,6 +2541,18 @@ void nds_gpu2d_start_frame(){
             u.refx_internal[affine] = u.refx[affine];
             u.refy_internal[affine] = u.refy[affine];
         }
+        ++u.fx_frame;
+    }
+    // Drop finished effects (the pool is drained at this boundary).
+    for (int e = 0; e < 2; ++e) {
+        if (!g_fx_count[e]) continue;
+        const uint32_t now = g_unit[e].fx_frame;
+        auto& v = g_fx[e];
+        v.erase(std::remove_if(v.begin(), v.end(), [&](const FxInst& f) {
+                    return now >= f.start &&
+                           (now - f.start) / f.ticks >= g_fx_sheets[f.sheet].frames;
+                }), v.end());
+        g_fx_count[e] = v.size();
     }
 }
 void nds_gpu2d_finish_frame(){
@@ -3368,3 +3446,64 @@ bool nds_gpu2d_bgext_write_cells(int engine, int bg, uint32_t x, uint32_t y,
                     cw * sizeof(uint32_t));
     return true;
 }
+
+// ---- Host-drawn effects (mod ABI nds_fx_*, nds_mod.h) ---------------------
+// Scheduler (emulation) thread only, from a mod hook.
+extern "C" {
+
+int nds_fx_sheet(const NdsFxSheetDesc* d) {
+    if (!d || !d->rgba || !d->w || !d->h || !d->frames || d->w > 4096u ||
+        d->h > 4096u || d->frames > 4096u)
+        return -1;
+    nds_gpu2d_memory_fence(NDS_GPU2D_FENCE_BGEXT);
+    FxSheet s;
+    s.w = d->w; s.h = d->h; s.frames = d->frames; s.cx = d->cx; s.cy = d->cy;
+    s.px.assign(d->rgba, d->rgba + static_cast<size_t>(d->w) * d->h * d->frames);
+    g_fx_sheets.push_back(std::move(s));
+    return static_cast<int>(g_fx_sheets.size() - 1);
+}
+
+int nds_fx_spawn(int engine, int sheet, int32_t world_x, int32_t world_y,
+                 uint32_t delay, uint32_t ticks, uint32_t flags, uint32_t gain) {
+    if (engine < 0 || engine > 1 || sheet < 0 ||
+        static_cast<size_t>(sheet) >= g_fx_sheets.size() || g_fx[engine].size() >= 64)
+        return 1;
+    nds_gpu2d_memory_fence(NDS_GPU2D_FENCE_BGEXT);
+    FxInst f;
+    f.sheet = static_cast<uint32_t>(sheet);
+    f.start = g_unit[engine].fx_frame + delay;
+    f.ticks = ticks ? ticks : 1u;
+    f.flags = flags;
+    f.gain = gain > 256u ? 256u : gain;
+    f.wx = world_x; f.wy = world_y;
+    g_fx[engine].push_back(f);
+    g_fx_count[engine] = g_fx[engine].size();
+    return 0;
+}
+
+void nds_fx_origin(int engine, int32_t world_x, int32_t world_y) {
+    if (engine < 0 || engine > 1) return;
+    g_unit[engine].fx_ox = world_x;
+    g_unit[engine].fx_oy = world_y;
+}
+
+void nds_fx_clip_lines(int engine, int32_t y0, int32_t y1) {
+    if (engine < 0 || engine > 1) return;
+    if (g_fx_clip0[engine] == y0 && g_fx_clip1[engine] == y1) return;
+    nds_gpu2d_memory_fence(NDS_GPU2D_FENCE_BGEXT);
+    g_fx_clip0[engine] = y0;
+    g_fx_clip1[engine] = y1;
+}
+
+void nds_fx_clear(int engine) {
+    if (engine < 0 || engine > 1 || g_fx[engine].empty()) return;
+    nds_gpu2d_memory_fence(NDS_GPU2D_FENCE_BGEXT);
+    g_fx[engine].clear();
+    g_fx_count[engine] = 0;
+}
+
+uint32_t nds_fx_frame(int engine) {
+    return (engine == 0 || engine == 1) ? g_unit[engine].fx_frame : 0u;
+}
+
+}  // extern "C"

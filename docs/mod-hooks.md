@@ -239,6 +239,37 @@ int  nds_bgext_write_cells(int engine, int bg, uint32_t x, uint32_t y,
 - Not handled: mosaic (ignored on an extended BG), affine/extended BGs,
   savestates (the mod re-registers on its next frame hook).
 
+### Effects (host-drawn RGBA strips, not DS hardware)
+
+`nds_fx_sheet` registers a strip of RGBA8 frames (copied); `nds_fx_spawn`
+shows one at a WORLD position on engine A or B. The runner draws it over the
+finished composite of each line (after BG/OBJ/3D and the color effects, before
+master brightness), so it needs no guest RAM, VRAM, palette or OAM: frames keep
+their full size and 24-bit colour. Real hardware cannot do this.
+
+- **Blend**: `ADD` (default) = `dst + rgb * a/255` per channel, saturating --
+  the PC client's "light" blend, where black adds nothing. `NDS_FX_ALPHA` =
+  `dst * (1 - a) + rgb * a`. `gain` (0..256) scales `a`. `NDS_FX_HFLIP` mirrors
+  the frame (the anchor is mirrored with it).
+- **Position**: `screen = world - origin`, with the origin (world pixel at
+  screen (0,0)) passed by the mod every frame (`nds_fx_origin`). The origin,
+  like the frame clock, lives in the 2D unit state and is latched with each
+  line, so a line draws with the values of its own frame.
+- **Time**: the runner's frame counter (`nds_fx_frame`, +1 per frame). A spawn
+  shows frame `(now - start) / ticks` from `start = now + delay` and is
+  dropped after the last frame.
+- **Depth**: on top of everything on the engine (effects of a hit are drawn
+  last on the PC too). `nds_fx_clip_lines(engine, y0, y1)` keeps screen lines
+  `[y0, y1)` clear, e.g. a HUD the game draws in the same 3D layer.
+- **Cost / parity**: with nothing spawned on an engine a line pays one count
+  test; while something is spawned that engine takes the general compositor
+  path. The parity path is unchanged while no effect is alive.
+- **Threading**: emulation thread only. `sheet`, `spawn`, `clear` and a
+  changed clip drain outstanding scanline jobs first (fence cause `bgext`).
+- Not handled: the direct / adaptive (HD) presenters (they do not call the
+  line compositor), savestates (spawned effects are dropped on load; sheets
+  stay registered).
+
 ### Extra RAM (runner-only, over a main-RAM mirror)
 
 `nds_mod_extra_ram(base, size)` lays `size` bytes of real, zeroed RAM over
