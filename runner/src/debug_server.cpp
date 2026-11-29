@@ -1121,6 +1121,10 @@ std::string handle(const std::string& line) {
                ",\"emu_ticks\":" + std::to_string(s.emu_ticks) +
                ",\"present_ticks\":" + std::to_string(s.present_ticks) +
                ",\"adaptive_ticks\":" + std::to_string(s.adaptive_ticks) +
+               ",\"soft_hires_ns\":" +
+                   std::to_string(nds_gpu3d_soft_hires_ns()) +
+               ",\"soft_hires_wait_ns\":" +
+                   std::to_string(nds_gpu3d_soft_hires_wait_ns()) +
                ",\"upload_ticks\":" + std::to_string(s.upload_ticks) +
                ",\"draw_ticks\":" + std::to_string(s.draw_ticks) +
                ",\"swap_ticks\":" + std::to_string(s.swap_ticks) +

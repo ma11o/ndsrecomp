@@ -10,6 +10,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdarg>
+#include <climits>
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
@@ -124,6 +125,246 @@ bool validate_gpu3d_device(const melonDS::GPU3D& gpu,
 // shader constants would otherwise permit.
 constexpr uint8_t kMaxInternalScale = 4u;
 uint8_t g_internal_scale = 1u;
+
+// -- Hi-res 3D ring for the CPU HD composite (RODS T28/T29) --------------
+// Filled by the compute readback (T28) or by the hi-res software tiles
+// (T29); read by nds_gpu2d_hd_framebuffer. Native-line packing (RGB6 +
+// alpha5), (256*scale) x (192*scale).
+bool g_hires_readback_enabled = false;
+std::vector<uint32_t> g_hires_frames[3];
+uint32_t g_hires_frame_scale[3] = {};
+uint32_t g_hires_frame_width[3] = {};
+int g_hires_latest = -1;
+
+// -- Hi-res software 3D (RODS T29) ----------------------------------------
+// The native SoftRenderer is fixed at 256x192. For an N x frame the same
+// polygon list is re-rasterized as N*N tiles of 256x192, each by its own
+// SoftRenderer instance with the vertices placed at N x their 4-bit
+// sub-pixel HiresPosition minus the tile origin. Tiles are spread over a
+// small worker pool. Started at VCount215 right after the native
+// RenderFrame (flat VRAM and Render* registers are latched for this frame)
+// and joined at the next VCount144, the same window the native threaded
+// renderer owns; the slot is published at dispatch so the 2D lines of this
+// frame pick it up (the composite runs after the join).
+struct SoftHiresTileWork {
+    std::unique_ptr<melonDS::SoftRenderer> renderer;
+    std::vector<melonDS::Vertex> vertices;
+    std::vector<melonDS::Polygon> polygons;
+    std::vector<melonDS::Polygon*> pointers;
+};
+
+struct SoftHiresPool {
+    std::mutex m;
+    std::condition_variable cv_start;
+    std::condition_variable cv_done;
+    std::vector<std::thread> threads;
+    std::vector<SoftHiresTileWork> work;   // one per thread
+    uint64_t generation = 0;
+    int next_tile = 0;
+    int tiles = 0;
+    int busy = 0;
+    bool quit = false;
+    bool active = false;                   // a frame is in flight
+    int scale = 1;
+    int slot = -1;
+    uint64_t last_ns = 0;                  // dispatch -> last tile done
+    uint64_t wait_ns = 0;                  // emu thread blocked in the join
+    std::chrono::steady_clock::time_point started;
+
+    ~SoftHiresPool() {
+        {
+            std::lock_guard<std::mutex> lock(m);
+            quit = true;
+        }
+        cv_start.notify_all();
+        for (auto& t : threads) if (t.joinable()) t.join();
+    }
+};
+SoftHiresPool g_soft_hires;
+
+int soft_hires_thread_count(int tiles) {
+    static const int configured = [] {
+        const char* v = std::getenv("NDS_HD_SOFT_THREADS");
+        return v && *v ? std::atoi(v) : 0;
+    }();
+    int n = configured;
+    if (n <= 0) {
+        const int hw = static_cast<int>(std::thread::hardware_concurrency());
+        n = hw > 3 ? hw - 2 : 1;
+        if (n > 4) n = 4;
+    }
+    if (n > tiles) n = tiles;
+    return n < 1 ? 1 : n;
+}
+
+void soft_hires_render_tile(SoftHiresTileWork& w, int tile) {
+    using melonDS::s32;
+    using melonDS::u32;
+    const int N = g_soft_hires.scale;
+    const int tx = tile % N, ty = tile / N;
+    const int ox = tx * 256, oy = ty * 192;
+    const auto& gpu3d = g_nds.GPU.GPU3D;
+    const int npolys = static_cast<int>(gpu3d.RenderNumPolygons);
+    w.vertices.resize(static_cast<size_t>(npolys) * 10u);
+    w.polygons.resize(static_cast<size_t>(npolys));
+    w.pointers.clear();
+    size_t vcount = 0;
+    for (int i = 0; i < npolys; ++i) {
+        const melonDS::Polygon* src = gpu3d.RenderPolygonRAM[i];
+        if (!src || src->Degenerate || src->NumVertices < 1 ||
+            src->NumVertices > 10)
+            continue;
+        s32 px[10], py[10];
+        s32 xmin = INT32_MAX, xmax = INT32_MIN, ymin = INT32_MAX,
+            ymax = INT32_MIN;
+        for (u32 v = 0; v < src->NumVertices; ++v) {
+            const melonDS::Vertex* vtx = src->Vertices[v];
+            px[v] = ((vtx->HiresPosition[0] * N) >> 4) - ox;
+            py[v] = ((vtx->HiresPosition[1] * N) >> 4) - oy;
+            if (px[v] < xmin) xmin = px[v];
+            if (px[v] > xmax) xmax = px[v];
+            if (py[v] < ymin) ymin = py[v];
+            if (py[v] > ymax) ymax = py[v];
+        }
+        // Skip polygons that miss the tile. A non-flat polygon covers rows
+        // [ymin, ymax); a flat one renders on its single row.
+        if (ymin >= 192 || xmin >= 256 || xmax < 0) continue;
+        if (ymax == ymin ? ymax < 0 : ymax <= 0) continue;
+        melonDS::Polygon& dst = w.polygons[w.pointers.size()];
+        dst = *src;
+        u32 vtop = 0, vbot = 0;
+        s32 ytop = INT32_MAX, ybot = INT32_MIN, xtop = 0, xbot = INT32_MIN;
+        for (u32 v = 0; v < src->NumVertices; ++v) {
+            melonDS::Vertex& nv = w.vertices[vcount + v];
+            nv = *src->Vertices[v];
+            nv.FinalPosition[0] = px[v];
+            nv.FinalPosition[1] = py[v];
+            dst.Vertices[v] = &nv;
+            // Same top/bottom choice as GPU3D::SubmitPolygon.
+            if (py[v] < ytop) { xtop = px[v]; ytop = py[v]; vtop = v; }
+            if (py[v] > ybot || (py[v] == ybot && px[v] > xbot)) {
+                xbot = px[v]; ybot = py[v]; vbot = v;
+            }
+        }
+        vcount += src->NumVertices;
+        dst.VTop = vtop; dst.VBottom = vbot;
+        dst.YTop = ytop; dst.YBottom = ybot;
+        dst.XTop = xtop; dst.XBottom = xbot;
+        w.pointers.push_back(&dst);
+    }
+    w.renderer->RenderTile(g_nds.GPU, w.pointers.data(),
+                           static_cast<int>(w.pointers.size()), N, ox, oy);
+    uint32_t* const out = g_hires_frames[g_soft_hires.slot].data();
+    const size_t W = 256u * static_cast<size_t>(N);
+    for (int y = 0; y < 192; ++y) {
+        const uint32_t* line = w.renderer->GetLine(y);
+        std::memcpy(out + (static_cast<size_t>(oy + y) * W) + ox, line,
+                    256u * sizeof(uint32_t));
+    }
+}
+
+void soft_hires_worker(int index) {
+    NdsHostProfThreadScope hostprof_scope(NDS_HOSTPROF_ROLE_RENDER);
+    uint64_t seen = 0;
+    std::unique_lock<std::mutex> lock(g_soft_hires.m);
+    for (;;) {
+        g_soft_hires.cv_start.wait(lock, [&] {
+            return g_soft_hires.quit || g_soft_hires.generation != seen;
+        });
+        if (g_soft_hires.quit) return;
+        seen = g_soft_hires.generation;
+        while (g_soft_hires.next_tile < g_soft_hires.tiles) {
+            const int tile = g_soft_hires.next_tile++;
+            ++g_soft_hires.busy;
+            lock.unlock();
+            soft_hires_render_tile(g_soft_hires.work[index], tile);
+            lock.lock();
+            if (--g_soft_hires.busy == 0 &&
+                g_soft_hires.next_tile >= g_soft_hires.tiles) {
+                g_soft_hires.last_ns = static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now() -
+                        g_soft_hires.started).count());
+                g_soft_hires.cv_done.notify_all();
+            }
+        }
+    }
+}
+
+// Join the in-flight hi-res frame (no-op when idle).
+void soft_hires_wait() {
+    std::unique_lock<std::mutex> lock(g_soft_hires.m);
+    if (!g_soft_hires.active) return;
+    const auto t0 = std::chrono::steady_clock::now();
+    g_soft_hires.cv_done.wait(lock, [] {
+        return g_soft_hires.busy == 0 &&
+               g_soft_hires.next_tile >= g_soft_hires.tiles;
+    });
+    g_soft_hires.active = false;
+    g_soft_hires.wait_ns = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - t0).count());
+}
+
+void soft_hires_stop_threads() {
+    soft_hires_wait();
+    {
+        std::lock_guard<std::mutex> lock(g_soft_hires.m);
+        g_soft_hires.quit = true;
+    }
+    g_soft_hires.cv_start.notify_all();
+    for (auto& t : g_soft_hires.threads) if (t.joinable()) t.join();
+    g_soft_hires.threads.clear();
+    g_soft_hires.work.clear();
+    std::lock_guard<std::mutex> lock(g_soft_hires.m);
+    g_soft_hires.quit = false;
+}
+
+bool soft_hires_wanted() {
+    return g_hires_readback_enabled && g_internal_scale > 1u &&
+           !g_nds.GPU.GPU3D.IsRendererAccelerated() &&
+           g_nds.GPU.GPU3D.GetRenderWidth() == 256u;
+}
+
+// Called right after the native VCount215 (RenderFrame).
+void soft_hires_dispatch() {
+    soft_hires_wait();
+    if (!soft_hires_wanted()) return;
+    const int N = g_internal_scale;
+    const int tiles = N * N;
+    const int threads = soft_hires_thread_count(tiles);
+    if (static_cast<int>(g_soft_hires.threads.size()) != threads) {
+        soft_hires_stop_threads();
+        g_soft_hires.work.resize(static_cast<size_t>(threads));
+        for (auto& w : g_soft_hires.work)
+            w.renderer = std::make_unique<melonDS::SoftRenderer>();
+        for (int i = 0; i < threads; ++i)
+            g_soft_hires.threads.emplace_back(soft_hires_worker, i);
+        std::fprintf(stderr,
+                     "[gpu3d] hi-res soft 3D: %dx, %d tiles on %d threads\n",
+                     N, tiles, threads);
+    }
+    const int slot = (g_hires_latest + 1) % 3;
+    const size_t count = static_cast<size_t>(256 * N) * (192u * N);
+    if (g_hires_frames[slot].size() != count)
+        g_hires_frames[slot].assign(count, 0u);
+    g_hires_frame_scale[slot] = static_cast<uint32_t>(N);
+    g_hires_frame_width[slot] = 256u * static_cast<uint32_t>(N);
+    {
+        std::lock_guard<std::mutex> lock(g_soft_hires.m);
+        g_soft_hires.scale = N;
+        g_soft_hires.slot = slot;
+        g_soft_hires.tiles = tiles;
+        g_soft_hires.next_tile = 0;
+        g_soft_hires.busy = 0;
+        g_soft_hires.active = true;
+        g_soft_hires.started = std::chrono::steady_clock::now();
+        ++g_soft_hires.generation;
+    }
+    g_hires_latest = slot;
+    g_soft_hires.cv_start.notify_all();
+}
+
 #if defined(NDS_HAVE_COMPUTE_RENDERER)
 bool g_display_readback_latency = false;
 bool g_compute_rendered_frame = false;
@@ -169,17 +410,11 @@ const char* g_compute_readback_mode = "glMapBuffer";
 // the native pack and covered by the same fence, then converted into the
 // native line packing so the 2D compositor can re-insert the 3D layer at
 // the internal resolution without a GL presenter.
-bool g_hires_readback_enabled = false;
 GLuint g_hires_pbo = 0;
 size_t g_hires_pbo_bytes = 0;
 bool g_hires_pending = false;
 uint32_t g_hires_pending_scale = 0;
 uint32_t g_hires_pending_width = 0;
-std::vector<uint32_t> g_hires_frames[3];
-uint32_t g_hires_frame_scale[3] = {};
-uint32_t g_hires_frame_width[3] = {};
-int g_hires_latest = -1;
-
 void hires_release() {
     if (g_hires_pbo) glDeleteBuffers(1, &g_hires_pbo);
     g_hires_pbo = 0;
@@ -859,42 +1094,32 @@ uint32_t nds_gpu3d_compute_output_texture_hires() {
 }
 
 void nds_gpu3d_set_hires_readback(bool enabled) {
-#if defined(NDS_HAVE_COMPUTE_RENDERER)
+    soft_hires_wait();
     g_hires_readback_enabled = enabled;
-    if (!enabled) g_hires_latest = -1;
-#else
-    (void)enabled;
-#endif
+    if (!enabled) {
+        g_hires_latest = -1;
+        soft_hires_stop_threads();
+    }
 }
 
 bool nds_gpu3d_hires_readback() {
-#if defined(NDS_HAVE_COMPUTE_RENDERER)
     return g_hires_readback_enabled;
-#else
-    return false;
-#endif
 }
 
 int nds_gpu3d_hires_latest_slot() {
-#if defined(NDS_HAVE_COMPUTE_RENDERER)
     return g_hires_readback_enabled ? g_hires_latest : -1;
-#else
-    return -1;
-#endif
 }
 
 const uint32_t* nds_gpu3d_hires_slot(int slot, uint32_t* scale,
                                      uint32_t* width) {
-#if defined(NDS_HAVE_COMPUTE_RENDERER)
     if (slot < 0 || slot > 2 || g_hires_frames[slot].empty()) return nullptr;
     if (scale) *scale = g_hires_frame_scale[slot];
     if (width) *width = g_hires_frame_width[slot];
     return g_hires_frames[slot].data();
-#else
-    (void)slot; (void)scale; (void)width;
-    return nullptr;
-#endif
 }
+
+uint64_t nds_gpu3d_soft_hires_ns() { return g_soft_hires.last_ns; }
+uint64_t nds_gpu3d_soft_hires_wait_ns() { return g_soft_hires.wait_ns; }
 
 bool nds_gpu3d_use_compute_renderer() {
 #if defined(NDS_HAVE_COMPUTE_RENDERER)
@@ -1134,6 +1359,7 @@ bool gpu3d_savestate_validate(const NdsGpu3dSaveState& in,
 bool gpu3d_savestate_import(const NdsGpu3dSaveState& in,
                             std::string* error) {
     if (!gpu3d_savestate_validate(in, error)) return false;
+    soft_hires_wait();
 #if defined(NDS_HAVE_COMPUTE_RENDERER)
     if (g_compute_readback_pending) compute_finish_readback();
     if (g_nds.GPU.GPU3D.IsRendererAccelerated()) glFinish();
@@ -1187,6 +1413,7 @@ bool gpu3d_savestate_import(const NdsGpu3dSaveState& in,
 }
 
 void nds_gpu3d_reset() {
+    soft_hires_wait();
     g_nds.ARM9Timestamp = 0;
     g_nds.GPU.GPU3D.Reset();
     // Match the retail/melonDS POWCNT1 reset value 0x820F.
@@ -1309,6 +1536,7 @@ void nds_gpu3d_vcount144() {
     // frame, each potentially a full renderer barrier, so sampling them at
     // 1-in-N would be a lottery ticket on a ~1 ms cost.
     NdsEmuScope emu_region(NDS_EMU_GPU3D_FRAME);
+    soft_hires_wait();
     if (!profiling()) {
         g_nds.GPU.GPU3D.VCount144(g_nds.GPU);
         return;
@@ -1343,10 +1571,12 @@ void nds_gpu3d_vcount215() {
              g_display_readback_latency))
             compute_submit_readback();
 #endif
+        soft_hires_dispatch();
         return;
     }
     const auto start = ProfileClock::now();
     g_nds.GPU.GPU3D.VCount215(g_nds.GPU);
+    soft_hires_dispatch();
 #if defined(NDS_HAVE_COMPUTE_RENDERER)
     if (g_nds.GPU.GPU3D.IsRendererAccelerated())
         g_compute_rendered_frame = true;

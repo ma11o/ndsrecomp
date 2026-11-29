@@ -43,6 +43,12 @@ public:
     const u32* GetAttrLine(int line) override;
     void SetRenderWidth(u32 width) override;
 
+    // RODS T29: rasterize one 256x192 tile of an N x scaled frame. The
+    // polygons' vertices already carry tile-relative scaled FinalPosition
+    // (YTop may be negative). Non-threaded; result via GetLine().
+    void RenderTile(const GPU& gpu, Polygon** polygons, int npolys,
+                    int scale, int tileX, int tileY);
+
     void SetupRenderThread(GPU& gpu);
     void EnableRenderThread();
     void StopRenderThread();
@@ -71,12 +77,14 @@ private:
     {
     public:
         constexpr Interpolator() {}
-        constexpr Interpolator(s32 x0, s32 x1, s32 w0, s32 w1)
+        constexpr Interpolator(s32 x0, s32 x1, s32 w0, s32 w1, int extrashift = 0)
         {
-            Setup(x0, x1, w0, w1);
+            Setup(x0, x1, w0, w1, extrashift);
         }
 
-        constexpr void Setup(s32 x0, s32 x1, s32 w0, s32 w1)
+        // extrashift (RODS T29): extra factor bits for hi-res tile rendering,
+        // where spans are N times longer than on hardware. 0 = hardware.
+        constexpr void Setup(s32 x0, s32 x1, s32 w0, s32 w1, int extrashift = 0)
         {
             this->x0 = x0;
             this->x1 = x1;
@@ -114,7 +122,7 @@ private:
                     this->w1d = w1 & 0xFFFE;
                 }
 
-                this->shift = 9;
+                this->shift = 9 + extrashift;
             }
             else
             {
@@ -124,7 +132,7 @@ private:
                 this->w0d = w0;
                 this->w1d = w1;
 
-                this->shift = 8;
+                this->shift = 8 + extrashift;
             }
         }
 
@@ -254,7 +262,7 @@ private:
             return x0;
         }
 
-        constexpr s32 Setup(s32 x0, s32 x1, s32 y0, s32 y1, s32 w0, s32 w1, s32 y)
+        constexpr s32 Setup(s32 x0, s32 x1, s32 y0, s32 y1, s32 w0, s32 w1, s32 y, int extrashift = 0)
         {
             this->x0 = x0;
             this->y = y;
@@ -320,7 +328,7 @@ private:
             s32 x = XVal();
 
             int interpoffset = (Increment >= 0x40000) && (side ^ Negative);
-            Interp.Setup(y0-interpoffset, y1-interpoffset, w0, w1);
+            Interp.Setup(y0-interpoffset, y1-interpoffset, w0, w1, extrashift);
             Interp.SetX(y);
 
             // used for calculating AA coverage
@@ -492,6 +500,11 @@ private:
     u8 StencilBuffer[MaxRenderWidth*2];
     int RenderWidth = 256;
     bool PrevIsShadowMask;
+
+    // RODS T29 tile mode (RenderTile); hardware path keeps the defaults.
+    bool TileMode = false;
+    int TileScale = 1, TileX = 0, TileY = 0;
+    int InterpShift = 0;
 
     bool Enabled;
 

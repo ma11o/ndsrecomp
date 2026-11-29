@@ -81,6 +81,10 @@ uint32_t nds_gpu3d_compute_output_texture_hires();
 void nds_gpu3d_set_hires_readback(bool enabled);
 bool nds_gpu3d_hires_readback();
 int nds_gpu3d_hires_latest_slot();   // -1 when no hi-res frame exists
+// RODS T29: wall time of the last hi-res software 3D frame (dispatch to
+// join), 0 when that path has not run.
+uint64_t nds_gpu3d_soft_hires_ns();
+uint64_t nds_gpu3d_soft_hires_wait_ns();   // emu thread blocked joining it
 const uint32_t* nds_gpu3d_hires_slot(int slot, uint32_t* scale,
                                      uint32_t* width);
 

@@ -653,7 +653,7 @@ void SoftRenderer::SetupPolygonLeftEdge(SoftRenderer::RendererPolygon* rp, s32 y
 
     rp->XL = rp->SlopeL.Setup(polygon->Vertices[rp->CurVL]->FinalPosition[0], polygon->Vertices[rp->NextVL]->FinalPosition[0],
                               polygon->Vertices[rp->CurVL]->FinalPosition[1], polygon->Vertices[rp->NextVL]->FinalPosition[1],
-                              polygon->FinalW[rp->CurVL], polygon->FinalW[rp->NextVL], y);
+                              polygon->FinalW[rp->CurVL], polygon->FinalW[rp->NextVL], y, InterpShift);
 }
 
 void SoftRenderer::SetupPolygonRightEdge(SoftRenderer::RendererPolygon* rp, s32 y) const
@@ -680,7 +680,7 @@ void SoftRenderer::SetupPolygonRightEdge(SoftRenderer::RendererPolygon* rp, s32 
 
     rp->XR = rp->SlopeR.Setup(polygon->Vertices[rp->CurVR]->FinalPosition[0], polygon->Vertices[rp->NextVR]->FinalPosition[0],
                               polygon->Vertices[rp->CurVR]->FinalPosition[1], polygon->Vertices[rp->NextVR]->FinalPosition[1],
-                              polygon->FinalW[rp->CurVR], polygon->FinalW[rp->NextVR], y);
+                              polygon->FinalW[rp->CurVR], polygon->FinalW[rp->NextVR], y, InterpShift);
 }
 
 void SoftRenderer::SetupPolygon(SoftRenderer::RendererPolygon* rp, Polygon* polygon) const
@@ -872,7 +872,7 @@ void SoftRenderer::RenderShadowMaskScanline(const GPU3D& gpu3d, RendererPolygon*
     int edge;
 
     s32 x = xstart;
-    Interpolator<0> interpX(xstart, xend+1, wl, wr);
+    Interpolator<0> interpX(xstart, xend+1, wl, wr, InterpShift);
 
     if (x < 0) x = 0;
     s32 xlimit;
@@ -887,6 +887,7 @@ void SoftRenderer::RenderShadowMaskScanline(const GPU3D& gpu3d, RendererPolygon*
     if (xlimit > RenderWidth) xlimit = RenderWidth;
 
     if (!l_filledge) x = xlimit;
+    if (x < 0) x = 0; // RODS T29: tile spans can start left of the tile
     else
     for (; x < xlimit; x++)
     {
@@ -1122,7 +1123,7 @@ void SoftRenderer::RenderPolygonScanline(const GPU& gpu, RendererPolygon* rp, s3
     int edge;
 
     s32 x = xstart;
-    Interpolator<0> interpX(xstart, xend+1, wl, wr);
+    Interpolator<0> interpX(xstart, xend+1, wl, wr, InterpShift);
 
     if (x < 0) x = 0;
     s32 xlimit;
@@ -1141,6 +1142,7 @@ void SoftRenderer::RenderPolygonScanline(const GPU& gpu, RendererPolygon* rp, s3
     }
 
     if (!l_filledge) x = xlimit;
+    if (x < 0) x = 0; // RODS T29: tile spans can start left of the tile
     else
     for (; x < xlimit; x++)
     {
@@ -1686,10 +1688,18 @@ void SoftRenderer::ClearBuffers(const GPU& gpu)
         u8 xoff = (gpu.GPU3D.RenderClearAttr2 >> 16) & 0xFF;
         u8 yoff = (gpu.GPU3D.RenderClearAttr2 >> 24) & 0xFF;
 
+        const u8 xoff0 = xoff;
         for (int y = 0; y < ScanlineWidth*192; y+=ScanlineWidth)
         {
+            if (TileMode)
+            {
+                // hi-res tile: sample the native clear image
+                const int ny = (TileY + y / ScanlineWidth) / TileScale;
+                yoff = (u8)(((gpu.GPU3D.RenderClearAttr2 >> 24) & 0xFF) + ny);
+            }
             for (int x = 0; x < RenderWidth; x++)
             {
+                if (TileMode) xoff = (u8)(xoff0 + (TileX + x) / TileScale);
                 u16 val2 = gpu.ReadVRAMFlat_Texture<u16>(0x40000 + (yoff << 9) + (xoff << 1));
                 u16 val3 = gpu.ReadVRAMFlat_Texture<u16>(0x60000 + (yoff << 9) + (xoff << 1));
 
@@ -1743,7 +1753,16 @@ void SoftRenderer::RenderPolygons(const GPU& gpu, bool threaded, Polygon** polyg
     for (int i = 0; i < npolys; i++)
     {
         if (polygons[i]->Degenerate) continue;
-        SetupPolygon(&PolygonList[j++], polygons[i]);
+        RendererPolygon* rp = &PolygonList[j++];
+        SetupPolygon(rp, polygons[i]);
+        // RODS T29: a tile polygon may start above the tile; scanlines < 0
+        // are never rendered, so position its edges at row 0 directly.
+        if (TileMode && polygons[i]->YTop < 0 &&
+            polygons[i]->YBottom != polygons[i]->YTop)
+        {
+            SetupPolygonLeftEdge(rp, 0);
+            SetupPolygonRightEdge(rp, 0);
+        }
     }
 
     RenderScanline(gpu, 0, j);
@@ -1769,6 +1788,19 @@ void SoftRenderer::RenderPolygons(const GPU& gpu, bool threaded, Polygon** polyg
         RenderedScanlines.store(192, std::memory_order_release);
         Platform::Semaphore_Post(Sema_ScanlineCount);
     }
+}
+
+void SoftRenderer::RenderTile(const GPU& gpu, Polygon** polygons, int npolys,
+                              int scale, int tileX, int tileY)
+{
+    TileMode = true;
+    TileScale = scale;
+    TileX = tileX;
+    TileY = tileY;
+    InterpShift = scale >= 4 ? 2 : (scale >= 2 ? 1 : 0);
+    RenderWidth = 256;
+    ClearBuffers(gpu);
+    RenderPolygons(gpu, false, polygons, npolys);
 }
 
 void SoftRenderer::VCount144(GPU& gpu)
