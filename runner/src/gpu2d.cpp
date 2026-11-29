@@ -179,6 +179,23 @@ uint32_t hd_meta(const Pixel& p, bool effects_enabled) {
            (static_cast<uint32_t>(p.priority) << 16) |
            (static_cast<uint32_t>(p.order) << 24);
 }
+// CPU HD composite (RODS T28). Per back/front buffer: the 3D-less 2D stack
+// of engine A (4 words per native pixel: top colour, top meta, below colour,
+// below meta; meta as hd_meta plus bit 6 = window lets the 3D layer through)
+// and a per-line record. See nds_gpu2d_hd_framebuffer in gpu2d.h.
+struct HdCpuLine {
+    Unit u{};
+    uint16_t render_xpos = 0;
+    uint8_t screen = 0;
+    bool valid = false;
+};
+int g_hd_cpu_scale = 1;
+std::vector<uint32_t> g_hd_cpu_layers[2];
+std::array<HdCpuLine, 192> g_hd_cpu_lines[2]{};
+int g_hd_cpu_hires_slot[2] = {-1, -1};
+std::vector<uint32_t> g_hd_cpu_out[2];
+std::vector<uint32_t> g_hd_cpu_row6;
+uint64_t g_hd_cpu_compose_ns = 0;
 bool g_direct_present_frame_active = false;
 bool g_frame_capture_active = false;
 bool g_present_capture_active = false;
@@ -952,7 +969,11 @@ std::vector<FxInst> g_fx[2];
 size_t g_fx_count[2] = {0, 0};
 int32_t g_fx_clip0[2] = {0, 0}, g_fx_clip1[2] = {0, 0};
 
-void fx_draw_line(const Unit& u, int engine, int y, uint32_t* out6) {
+// scale > 1 draws the same native-resolution strip onto a hi-res row of
+// 256*scale pixels (each native column covers scale output pixels), for the
+// CPU HD composite.
+void fx_draw_line(const Unit& u, int engine, int y, uint32_t* out6,
+                  int scale = 1) {
     if (y >= g_fx_clip0[engine] && y < g_fx_clip1[engine]) return;
     for (const FxInst& f : g_fx[engine]) {
         if (u.fx_frame < f.start) continue;
@@ -974,16 +995,19 @@ void fx_draw_line(const Unit& u, int engine, int y, uint32_t* out6) {
             const uint32_t c = src[hflip ? static_cast<int32_t>(s.w) - 1 - k : k];
             const uint32_t a = ((c >> 24) * f.gain) >> 8;   // 0..255
             if (!a) continue;
-            uint32_t o = out6[x], r = 0;
-            for (int ch = 0; ch < 3; ++ch) {
-                const uint32_t d = (o >> (ch * 8)) & 0x3Fu;
-                const uint32_t v8 = (c >> (ch * 8)) & 0xFFu;
-                uint32_t v;
-                if (add) v = d + ((v8 * a + 255u * 2u) / (255u * 4u));
-                else     v = (d * (255u - a) + (v8 >> 2) * a + 127u) / 255u;
-                r |= std::min<uint32_t>(v, 0x3Fu) << (ch * 8);
+            for (int sx = 0; sx < scale; ++sx) {
+                const int32_t ox = x * scale + sx;
+                uint32_t o = out6[ox], r = 0;
+                for (int ch = 0; ch < 3; ++ch) {
+                    const uint32_t d = (o >> (ch * 8)) & 0x3Fu;
+                    const uint32_t v8 = (c >> (ch * 8)) & 0xFFu;
+                    uint32_t v;
+                    if (add) v = d + ((v8 * a + 255u * 2u) / (255u * 4u));
+                    else     v = (d * (255u - a) + (v8 >> 2) * a + 127u) / 255u;
+                    r |= std::min<uint32_t>(v, 0x3Fu) << (ch * 8);
+                }
+                out6[ox] = r;
             }
-            out6[x] = r;
         }
     }
 }
@@ -1294,7 +1318,7 @@ uint8_t bg_active_mask(const Unit& u, bool bg0_3d) {
 void compose_line6(int engine, int y, const Unit& u, const uint8_t* palette,
                    const uint8_t* oam, const NdsVramRendererView& vram,
                    const uint32_t* line3d, bool bg0_3d, uint32_t* out,
-                   LineScratch& sc) {
+                   LineScratch& sc, uint32_t* hd_layers = nullptr) {
     std::array<Pixel,256>& obj = sc.obj;
     std::array<uint8_t,256>& obj_window = sc.obj_window;
     const auto obj_start = profiling() ? std::chrono::steady_clock::now()
@@ -1340,6 +1364,19 @@ void compose_line6(int engine, int y, const Unit& u, const uint8_t* palette,
             push(Pixel{rgb6(static_cast<uint16_t>(c & 0x7FFFu)),
                        l.target, 0, l.prio, l.order, true});
         }
+        // OBJ before 3D: (priority, order) is a total order, so the pair is
+        // the same as pushing 3D first, and the pair recorded here for the
+        // CPU HD composite is exactly the stack with the 3D layer removed.
+        if (obj[x].valid && (window_mask & 0x10u)) push(obj[x]);
+        if (hd_layers) {
+            const bool effects_enabled = (window_mask & 0x20u) != 0u;
+            const uint32_t win3d = (window_mask & 0x01u) ? 0x40u : 0u;
+            uint32_t* const h = hd_layers + x * 4;
+            h[0] = top.color;
+            h[1] = hd_meta(top, effects_enabled) | win3d;
+            h[2] = below.color;
+            h[3] = hd_meta(below, effects_enabled) | win3d;
+        }
         if (bg0_3d && line3d && (window_mask & 0x01u)) {
             const uint32_t c3 = line3d[x];
             const uint8_t a3 = static_cast<uint8_t>((c3 >> 24) & 0x1Fu);
@@ -1348,7 +1385,6 @@ void compose_line6(int engine, int y, const Unit& u, const uint8_t* palette,
             if (a3)
                 push(Pixel{c3 & 0x003F3F3Fu, 0x01u, 0, prio3d, 1, true, a3});
         }
-        if (obj[x].valid && (window_mask & 0x10u)) push(obj[x]);
         out[x] = compose(u, top, below, (window_mask & 0x20u) != 0u);
     }
     if (g_fx_count[engine]) fx_draw_line(u, engine, y, out);
@@ -1505,9 +1541,16 @@ void render_engine_line(LineJob& job, int engine, LineScratch& sc) {
         std::array<uint32_t, 256>& comp6 = sc.comp6;
         const bool need_comp =
             mode == 1u || (cap && !(u.capture & 0x01000000u));
+        uint32_t* hd_layers = nullptr;
+        if (engine == 0 && bg0_3d && mode == 1u && need_comp &&
+            g_hd_cpu_scale > 1 &&
+            g_hd_cpu_layers[job.buffer].size() == 256u * 192u * 4u) {
+            hd_layers = g_hd_cpu_layers[job.buffer].data() + y * 256 * 4;
+            g_hd_cpu_lines[job.buffer][y].valid = true;
+        }
         if (need_comp)
             compose_line6(engine, y, u, palette, oam, vram, line3d,
-                          bg0_3d, comp6.data(), sc);
+                          bg0_3d, comp6.data(), sc, hd_layers);
         const uint32_t mbmode = u.master_bright >> 14;
         const uint32_t mb = std::min<uint32_t>(16, u.master_bright & 0x1Fu);
         auto bright = [&](uint32_t c6) {
@@ -1847,6 +1890,17 @@ void latch_line(int y, LineJob& job) {
     }
     job.bg0_3d = (job.unit[0].dispcnt & 0x8u) != 0 &&
                  (job.unit[0].dispcnt & 0x100u) != 0;
+    {
+        HdCpuLine& hd = g_hd_cpu_lines[job.buffer][y];
+        hd.valid = false;   // set by the engine-A render when it records
+        if (g_hd_cpu_scale > 1) {
+            if (g_hd_cpu_layers[job.buffer].size() != 256u * 192u * 4u)
+                g_hd_cpu_layers[job.buffer].assign(256u * 192u * 4u, 0u);
+            hd.u = job.unit[0];
+            hd.screen = static_cast<uint8_t>(job.screen[0]);
+            hd.render_xpos = nds_gpu3d_render_xpos();
+        }
+    }
 
     // The 3D line and the wide-3D snapshot are pulled here, in scanline order,
     // under exactly the condition the inline render used: GPU3D::GetLine writes
@@ -1879,6 +1933,13 @@ void latch_line(int y, LineJob& job) {
             }
         }
     }
+
+    // The native 3D lines of this frame come from the readback that has
+    // landed by line 0 (nds_gpu3d_line above may have just finished it); the
+    // hi-res copy from the same readback is the one this frame composes with.
+    if (y == 0)
+        g_hd_cpu_hires_slot[job.buffer] =
+            g_hd_cpu_scale > 1 ? nds_gpu3d_hires_latest_slot() : -1;
 
     // Affine reference accumulators advance once per decoded line, per layer.
     for (int e = 0; e < 2; ++e) {
@@ -3206,6 +3267,129 @@ const uint32_t* nds_gpu2d_adaptive_framebuffer(int screen, uint16_t* width) {
         ++g_hd_frames;
     }
     return adaptive.data();
+}
+
+void nds_gpu2d_set_hd_cpu(int scale) {
+    drain_pool(NDS_GPU2D_FENCE_PRESENT);
+    g_hd_cpu_scale = scale > 1 ? scale : 1;
+    nds_gpu3d_set_hires_readback(g_hd_cpu_scale > 1);
+    if (g_hd_cpu_scale <= 1) {
+        for (auto& lines : g_hd_cpu_lines)
+            for (auto& line : lines) line.valid = false;
+    }
+}
+
+int nds_gpu2d_hd_cpu_scale() { return g_hd_cpu_scale; }
+
+uint64_t nds_gpu2d_hd_compose_ns() { return g_hd_cpu_compose_ns; }
+
+const uint32_t* nds_gpu2d_hd_framebuffer(int screen, int* scale_out) {
+    drain_pool(NDS_GPU2D_FENCE_PRESENT);
+    screen &= 1;
+    if (g_hd_cpu_scale <= 1) return nullptr;
+    const int front = g_front;
+    const auto& lines = g_hd_cpu_lines[front];
+    bool any = false;
+    for (const HdCpuLine& line : lines)
+        if (line.valid && line.screen == screen) { any = true; break; }
+    if (!any) return nullptr;
+    uint32_t s = 0, hires_width = 0;
+    const uint32_t* const hires = nds_gpu3d_hires_slot(
+        g_hd_cpu_hires_slot[front], &s, &hires_width);
+    if (!hires || s < 2u || hires_width != 256u * s) return nullptr;
+    const auto start = std::chrono::steady_clock::now();
+    const int S = static_cast<int>(s);
+    const int W = 256 * S;
+    std::vector<uint32_t>& out = g_hd_cpu_out[screen];
+    out.resize(static_cast<size_t>(W) * 192u * s);
+    g_hd_cpu_row6.resize(static_cast<size_t>(W));
+    uint32_t* const row6 = g_hd_cpu_row6.data();
+    const uint32_t* const native = g_fb[front][screen].data();
+    const uint32_t* const layers = g_hd_cpu_layers[front].data();
+    auto ahead = [](const Pixel& a, const Pixel& b) {
+        return a.priority < b.priority ||
+               (a.priority == b.priority && a.order < b.order);
+    };
+    auto unpack = [](uint32_t color, uint32_t meta) {
+        Pixel p;
+        p.color = color;
+        p.target = static_cast<uint8_t>(meta & 0x3Fu);
+        p.alpha = static_cast<uint8_t>((meta >> 8) & 0xFFu);
+        p.priority = static_cast<uint8_t>((meta >> 16) & 0xFFu);
+        p.order = static_cast<uint8_t>((meta >> 24) & 0xFFu);
+        p.valid = true;
+        return p;
+    };
+    for (int y = 0; y < 192; ++y) {
+        const HdCpuLine& line = lines[y];
+        uint32_t* const out_line0 =
+            out.data() + static_cast<size_t>(y) * S * W;
+        if (!line.valid || line.screen != screen) {
+            const uint32_t* const src = native + y * 256;
+            for (int x = 0; x < 256; ++x)
+                std::fill_n(out_line0 + x * S, S, src[x]);
+            for (int sy = 1; sy < S; ++sy)
+                std::copy_n(out_line0, W, out_line0 + sy * W);
+            continue;
+        }
+        const Unit& u = line.u;
+        const uint8_t prio3d = static_cast<uint8_t>(u.bgcnt[0] & 3u);
+        const uint32_t mbmode = u.master_bright >> 14;
+        const uint32_t mb = std::min<uint32_t>(16, u.master_bright & 0x1Fu);
+        const uint32_t* const lay = layers + y * 256 * 4;
+        // RenderXPos is a native scroll; the hi-res raster is unscrolled
+        // (same mapping as the GL presenter's hdMode path).
+        const uint32_t xpos = line.render_xpos;
+        int shift = 0;
+        bool shift_right = false;
+        if (xpos & 0x100u) {
+            shift = std::min(256, 512 - static_cast<int>(xpos & 0x1FFu)) * S;
+            shift_right = true;
+        } else {
+            shift = static_cast<int>(xpos & 0xFFu) * S;
+        }
+        for (int sy = 0; sy < S; ++sy) {
+            const uint32_t* const hrow =
+                hires + static_cast<size_t>(y * S + sy) * W;
+            for (int x = 0; x < 256; ++x) {
+                const uint32_t* const h = lay + x * 4;
+                const Pixel top0 = unpack(h[0], h[1]);
+                const Pixel below0 = unpack(h[2], h[3]);
+                const bool effects = (h[1] & 0x80u) != 0u;
+                const bool win3d = (h[1] & 0x40u) != 0u;
+                for (int sx = 0; sx < S; ++sx) {
+                    const int X = x * S + sx;
+                    Pixel top = top0, below = below0;
+                    const int hx = shift_right ? X - shift : X + shift;
+                    if (win3d && hx >= 0 && hx < W) {
+                        const uint32_t c3 = hrow[hx];
+                        const uint8_t a3 =
+                            static_cast<uint8_t>((c3 >> 24) & 0x1Fu);
+                        if (a3) {
+                            const Pixel p{c3 & 0x003F3F3Fu, 0x01u, 0,
+                                          prio3d, 1, true, a3};
+                            if (ahead(p, top)) { below = top; top = p; }
+                            else if (ahead(p, below)) { below = p; }
+                        }
+                    }
+                    row6[X] = compose(u, top, below, effects);
+                }
+            }
+            if (g_fx_count[0]) fx_draw_line(u, 0, y, row6, S);
+            uint32_t* const dst = out_line0 + sy * W;
+            for (int X = 0; X < W; ++X) {
+                uint32_t c = row6[X];
+                if (mbmode == 1u) c = brighten(c, mb, 0u);
+                else if (mbmode == 2u) c = darken(c, mb, 15u);
+                dst[X] = to_rgb32(c);
+            }
+        }
+    }
+    g_hd_cpu_compose_ns = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - start).count());
+    if (scale_out) *scale_out = S;
+    return out.data();
 }
 
 void nds_gpu2d_invalidate_hd_frame() {

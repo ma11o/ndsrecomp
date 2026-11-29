@@ -1336,6 +1336,15 @@ struct FrontendPresentation {
     SDL_Rect bottom_rect{0, kScreenHeight, kScreenWidth, kScreenHeight};
     int logical_width = kScreenWidth;
     int logical_height = kScreenHeight * 2;
+    // CPU HD composite (RODS T28): a streaming texture per screen at
+    // 256*scale x 192*scale, used instead of textures[] on frames where
+    // nds_gpu2d_hd_framebuffer() produced an image for that screen. Logical
+    // sizes, destination rects and touch mapping are unchanged: only the
+    // texel density of the source texture differs.
+    SDL_Texture* hd_textures[2]{};
+    int hd_texture_scale[2]{};
+    const uint32_t* hd_pixels[2]{};
+    int hd_scale[2]{};
 };
 
 // Where the debug port's touch command aims: the bottom-screen renderer and
@@ -1408,6 +1417,13 @@ void destroy_presentation(FrontendPresentation& presentation) {
     for (SDL_Texture*& texture : presentation.textures) {
         if (texture) SDL_DestroyTexture(texture);
         texture = nullptr;
+    }
+    for (int screen = 0; screen < 2; ++screen) {
+        if (presentation.hd_textures[screen])
+            SDL_DestroyTexture(presentation.hd_textures[screen]);
+        presentation.hd_textures[screen] = nullptr;
+        presentation.hd_texture_scale[screen] = 0;
+        presentation.hd_pixels[screen] = nullptr;
     }
     if (presentation.separate && presentation.renderers[1])
         SDL_DestroyRenderer(presentation.renderers[1]);
@@ -1951,10 +1967,48 @@ bool create_presentation(const NdsFrontendOptions& options,
     return true;
 }
 
+// Uploads this frame's CPU HD image for the screen into its HD texture
+// (created or resized on demand). False leaves the native texture in use.
+bool upload_hd_screen(FrontendPresentation& presentation, int screen) {
+    const uint32_t* pixels = presentation.hd_pixels[screen];
+    const int scale = presentation.hd_scale[screen];
+    if (!pixels || scale < 2 || !presentation.renderers[screen] ||
+        presentation.screen_widths[screen] != kScreenWidth)
+        return false;
+    if (presentation.hd_texture_scale[screen] != scale) {
+        if (presentation.hd_textures[screen])
+            SDL_DestroyTexture(presentation.hd_textures[screen]);
+        presentation.hd_textures[screen] = SDL_CreateTexture(
+            presentation.renderers[screen], SDL_PIXELFORMAT_ARGB8888,
+            SDL_TEXTUREACCESS_STREAMING,
+            kScreenWidth * scale, kScreenHeight * scale);
+        presentation.hd_texture_scale[screen] =
+            presentation.hd_textures[screen] ? scale : 0;
+        if (!presentation.hd_textures[screen]) {
+            std::fprintf(stderr, "[sdl] HD texture failed: %s\n",
+                         SDL_GetError());
+            return false;
+        }
+        set_texture_scale_nearest(presentation.hd_textures[screen]);
+    }
+    SDL_UpdateTexture(presentation.hd_textures[screen], nullptr, pixels,
+                      kScreenWidth * scale * static_cast<int>(sizeof(uint32_t)));
+    return true;
+}
+
 void render_screen(FrontendPresentation& presentation, int screen,
                    const SDL_Rect& destination) {
     SDL_Renderer* renderer = presentation.renderers[screen];
     SDL_Texture* source = presentation.textures[screen];
+    if (presentation.hd_pixels[screen] && presentation.hd_textures[screen] &&
+        presentation.hd_texture_scale[screen] ==
+            presentation.hd_scale[screen]) {
+        // Already denser than any supersample target; drawn straight into
+        // the logical destination, which SDL scales to the window's pixels.
+        render_texture(renderer, presentation.hd_textures[screen],
+                       &destination);
+        return;
+    }
     if (presentation.sample_scale > 1 && presentation.sample_targets[screen]) {
         SDL_SetRenderTarget(renderer, presentation.sample_targets[screen]);
         SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
@@ -1972,6 +2026,17 @@ struct PresentationTicks {
     uint64_t swap = 0;
     bool ok = true;
 };
+
+// CPU HD composite (RODS T28): on whenever an internal resolution > 1 is
+// set, unless NDS_HD_CPU=0. It covers every screen/layout the GL top-window
+// presenter does not (engine A on the bottom screen, single-window layouts).
+bool hd_cpu_requested() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("NDS_HD_CPU");
+        return !(value && std::strcmp(value, "0") == 0);
+    }();
+    return enabled;
+}
 
 // All-or-nothing. The only fallible step is the renderer rebuild, so it runs
 // FIRST and nothing else is touched until it has succeeded: a failed apply
@@ -1994,6 +2059,7 @@ bool apply_performance_governor_stage(
     presentation.sample_scale =
         stage >= 2u ? 1 : presentation.configured_sample_scale;
     nds_gpu2d_set_hd_emit(target_scale > 1u && presentation.gl_top);
+    nds_gpu2d_set_hd_cpu(hd_cpu_requested() ? target_scale : 1);
     return true;
 }
 
@@ -2037,9 +2103,15 @@ PresentationTicks present_screens(FrontendPresentation& presentation,
         ticks.upload += gl_ticks.upload;
         ticks.draw += gl_ticks.draw;
         ticks.swap += gl_ticks.swap;
-        bottom_pixels = runtime_menu_overlay(
-            runtime_ui, bottom_pixels, bottom_width, kScreenHeight);
+        {
+            const uint32_t* const before = bottom_pixels;
+            bottom_pixels = runtime_menu_overlay(
+                runtime_ui, bottom_pixels, bottom_width, kScreenHeight);
+            if (bottom_pixels != before) presentation.hd_pixels[1] = nullptr;
+        }
         uint64_t start = SDL_GetPerformanceCounter();
+        if (!upload_hd_screen(presentation, 1))
+            presentation.hd_pixels[1] = nullptr;
         SDL_UpdateTexture(presentation.textures[1], nullptr, bottom_pixels,
                           bottom_width * sizeof(uint32_t));
         ticks.upload += SDL_GetPerformanceCounter() - start;
@@ -2061,9 +2133,16 @@ PresentationTicks present_screens(FrontendPresentation& presentation,
 #endif
         return ticks;
     }
-    top_pixels = runtime_menu_overlay(
-        runtime_ui, top_pixels, top_width, kScreenHeight);
+    {
+        const uint32_t* const before = top_pixels;
+        top_pixels = runtime_menu_overlay(
+            runtime_ui, top_pixels, top_width, kScreenHeight);
+        if (top_pixels != before) presentation.hd_pixels[0] = nullptr;
+    }
     uint64_t start = SDL_GetPerformanceCounter();
+    for (int screen = 0; screen < 2; ++screen)
+        if (!upload_hd_screen(presentation, screen))
+            presentation.hd_pixels[screen] = nullptr;
     SDL_UpdateTexture(presentation.textures[0], nullptr, top_pixels,
                       top_width * sizeof(uint32_t));
     SDL_UpdateTexture(presentation.textures[1], nullptr, bottom_pixels,
@@ -2268,13 +2347,23 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
         SDL_Quit();
         return 1;
     }
-    if (options.internal_resolution > 1 && !presentation.gl_top) {
+    if (options.internal_resolution > 1 && !hd_cpu_requested() &&
+        !presentation.gl_top) {
         std::fprintf(stderr,
             "[sdl] internal resolution %ux renders but is not presented: "
             "the extra sample density needs the direct OpenGL top-screen "
-            "presenter\n",
+            "presenter (NDS_HD_CPU=0 disabled the CPU composite)\n",
             static_cast<unsigned>(options.internal_resolution));
     }
+    if (options.internal_resolution > 1 && hd_cpu_requested())
+        std::fprintf(stderr,
+            "[sdl] internal resolution %ux presented by the CPU HD "
+            "composite (3D at %ux, 2D nearest)\n",
+            static_cast<unsigned>(options.internal_resolution),
+            static_cast<unsigned>(options.internal_resolution));
+    nds_gpu2d_set_hd_cpu(hd_cpu_requested()
+                             ? static_cast<int>(initial_internal_resolution)
+                             : 1);
     // The adaptive compositor only pays for the extra per-pixel stores when
     // something can consume them.
     nds_gpu2d_set_hd_emit(initial_internal_resolution > 1 &&
@@ -4040,6 +4129,7 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
             blend_half(blend_cache.previous[1].data(), bottom_pixels,
                        blend_cache.blended[1].data(),
                        blend_cache.previous[1].size());
+            presentation.hd_pixels[0] = presentation.hd_pixels[1] = nullptr;
             const PresentationTicks synthetic_ticks = present_screens(
                 presentation, blend_cache.blended[0].data(), top_width,
                 blend_cache.blended[1].data(), bottom_width,
@@ -4063,6 +4153,27 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
             // here only keeps the OS message queue from backing up across the
             // extra present.
             SDL_PumpEvents();
+        }
+        // CPU HD composite for the real present only (synthetic
+        // interpolation frames above stay native; they never set these).
+        {
+            const uint64_t hd_start = SDL_GetPerformanceCounter();
+            const int widths[2] = {top_width, bottom_width};
+            for (int screen = 0; screen < 2; ++screen) {
+                presentation.hd_pixels[screen] = nullptr;
+                presentation.hd_scale[screen] = 0;
+                if (nds_gpu2d_hd_cpu_scale() < 2 || widths[screen] != 256 ||
+                    (screen == 0 && presentation.gl_top) ||
+                    (screen == 0 && nds_gpu2d_direct_present_frame_active()))
+                    continue;
+                int scale = 0;
+                const uint32_t* pixels =
+                    nds_gpu2d_hd_framebuffer(screen, &scale);
+                if (!pixels) continue;
+                presentation.hd_pixels[screen] = pixels;
+                presentation.hd_scale[screen] = scale;
+            }
+            phase_adaptive_ticks += SDL_GetPerformanceCounter() - hd_start;
         }
         const PresentationTicks presentation_ticks = present_screens(
             presentation, top_pixels, top_width,

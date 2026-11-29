@@ -1902,14 +1902,25 @@ std::string handle(const std::string& line) {
         const std::string engine = json_str(line, "engine", "A");
         const int screen = (engine == "B" || engine == "b") ? 1 : 0;
         uint16_t width = 256;
+        uint16_t height = 192;
         const bool adaptive = json_bool(line, "adaptive", false);
         const uint32_t* fb = adaptive
             ? nds_gpu2d_adaptive_framebuffer(screen, &width)
             : nds_gpu2d_framebuffer(screen);
+        // "hd": the CPU HD composite of this screen (RODS T28), the image the
+        // frontend presents at --internal-resolution > 1; native otherwise.
+        if (json_bool(line, "hd", false)) {
+            int scale = 0;
+            if (const uint32_t* hd = nds_gpu2d_hd_framebuffer(screen, &scale)) {
+                fb = hd;
+                width = static_cast<uint16_t>(256 * scale);
+                height = static_cast<uint16_t>(192 * scale);
+            }
+        }
         if (!fb) return "{\"error\":\"framebuffer not ready\"}";
         std::string rgb;
-        rgb.reserve(size_t{width} * 192u * 6u);
-        for (size_t i = 0; i < size_t{width} * 192u; ++i) {
+        rgb.reserve(size_t{width} * height * 6u);
+        for (size_t i = 0; i < size_t{width} * height; ++i) {
             const uint32_t px = fb[i];
             const uint8_t c[3] = {
                 static_cast<uint8_t>(px >> 16),
@@ -1919,7 +1930,8 @@ std::string handle(const std::string& line) {
             append_hex(rgb, c, sizeof(c));
         }
         return "{\"w\":" + std::to_string(width) +
-            ",\"h\":192,\"rgb\":\"" + rgb + "\"}";
+            ",\"h\":" + std::to_string(height) +
+            ",\"rgb\":\"" + rgb + "\"}";
     }
     if (cmd == "touch") {
         const uint16_t x = static_cast<uint16_t>(json_u64(line, "x", 0));

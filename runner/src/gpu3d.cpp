@@ -16,6 +16,7 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <vector>
 
 #include "io.h"
 #include "gpu2d.h"
@@ -163,6 +164,91 @@ GLsync g_compute_fence = nullptr;
 // readback path produced its numbers.
 const char* g_compute_readback_mode = "glMapBuffer";
 
+// ── Hi-res 3D readback for the CPU HD composite (RODS T28) ─────────────
+// A second pack of the scaled RGBA8 surface into its own PBO, queued with
+// the native pack and covered by the same fence, then converted into the
+// native line packing so the 2D compositor can re-insert the 3D layer at
+// the internal resolution without a GL presenter.
+bool g_hires_readback_enabled = false;
+GLuint g_hires_pbo = 0;
+size_t g_hires_pbo_bytes = 0;
+bool g_hires_pending = false;
+uint32_t g_hires_pending_scale = 0;
+uint32_t g_hires_pending_width = 0;
+std::vector<uint32_t> g_hires_frames[3];
+uint32_t g_hires_frame_scale[3] = {};
+uint32_t g_hires_frame_width[3] = {};
+int g_hires_latest = -1;
+
+void hires_release() {
+    if (g_hires_pbo) glDeleteBuffers(1, &g_hires_pbo);
+    g_hires_pbo = 0;
+    g_hires_pbo_bytes = 0;
+    g_hires_pending = false;
+}
+
+void hires_submit() {
+    g_hires_pending = false;
+    if (!g_hires_readback_enabled) return;
+    auto* renderer = dynamic_cast<melonDS::ComputeRenderer*>(
+        &g_nds.GPU.GPU3D.GetCurrentRenderer());
+    if (!renderer || renderer->GetScaleFactor() <= 1) return;
+    const GLuint tex = renderer->GetHiResTexture();
+    if (!tex) return;
+    const uint32_t scale = static_cast<uint32_t>(renderer->GetScaleFactor());
+    const uint32_t width = g_nds.GPU.GPU3D.GetRenderWidth() * scale;
+    const size_t bytes = static_cast<size_t>(width) * 192u * scale * 4u;
+    if (!g_hires_pbo) glGenBuffers(1, &g_hires_pbo);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, g_hires_pbo);
+    if (g_hires_pbo_bytes != bytes) {
+        glBufferData(GL_PIXEL_PACK_BUFFER, static_cast<GLsizeiptr>(bytes),
+                     nullptr, GL_STREAM_READ);
+        g_hires_pbo_bytes = bytes;
+    }
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    g_hires_pending = true;
+    g_hires_pending_scale = scale;
+    g_hires_pending_width = width;
+}
+
+void hires_finish() {
+    if (!g_hires_pending) return;
+    g_hires_pending = false;
+    static const auto lut = [] {
+        struct L { uint8_t c6[256]; uint8_t a5[256]; } l{};
+        for (uint32_t v = 0; v < 256u; ++v) {
+            l.c6[v] = static_cast<uint8_t>((v * 63u + 127u) / 255u);
+            l.a5[v] = static_cast<uint8_t>((v * 31u + 127u) / 255u);
+        }
+        return l;
+    }();
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, g_hires_pbo);
+    const uint8_t* src = static_cast<const uint8_t*>(
+        glMapBuffer(GL_PIXEL_PACK_BUFFER, GL_READ_ONLY));
+    if (src) {
+        const int slot = (g_hires_latest + 1) % 3;
+        const size_t count = g_hires_pbo_bytes / 4u;
+        auto& dst = g_hires_frames[slot];
+        dst.resize(count);
+        // FinalFB stores DS red in the texture's blue channel (see the
+        // presenter shader's hi.bgr swizzle).
+        for (size_t i = 0; i < count; ++i) {
+            const uint8_t* p = src + i * 4u;
+            dst[i] = static_cast<uint32_t>(lut.c6[p[2]]) |
+                     (static_cast<uint32_t>(lut.c6[p[1]]) << 8) |
+                     (static_cast<uint32_t>(lut.c6[p[0]]) << 16) |
+                     (static_cast<uint32_t>(lut.a5[p[3]]) << 24);
+        }
+        glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
+        g_hires_frame_scale[slot] = g_hires_pending_scale;
+        g_hires_frame_width[slot] = g_hires_pending_width;
+        g_hires_latest = slot;
+    }
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+}
+
 void clear_compute_gl_errors() {
     while (glGetError() != GL_NO_ERROR) {}
 }
@@ -215,6 +301,7 @@ bool compute_gl_has_extension(const char* name) {
 // created the objects being released.
 void compute_readback_shutdown() {
     compute_drop_fence();
+    hires_release();
     if (g_compute_pbo) {
         glBindBuffer(GL_PIXEL_PACK_BUFFER, g_compute_pbo);
         if (g_compute_pbo_map) glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
@@ -283,6 +370,9 @@ void compute_submit_readback() {
     // Order the compute shader's image stores before queuing the low-resolution
     // texture copy into its pixel-pack buffer.
     glMemoryBarrier(GL_TEXTURE_UPDATE_BARRIER_BIT);
+    // Queued before the native pack: the non-persistent native path relies on
+    // PrepareCaptureFrame leaving its own PBO bound for the consumer.
+    hires_submit();
     if (g_compute_pbo_map) {
         glBindBuffer(GL_PIXEL_PACK_BUFFER, g_compute_pbo);
         glBindTexture(GL_TEXTURE_2D, nds_gpu3d_compute_output_texture());
@@ -383,6 +473,11 @@ void compute_finish_readback() {
         if (!g_compute_pbo_map &&
             glUnmapBuffer(GL_PIXEL_PACK_BUFFER) != GL_TRUE) valid = false;
     }
+    if (valid) {
+        if (!g_compute_pbo_map) glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+        hires_finish();
+    }
+    g_hires_pending = false;
     compute_drop_fence();
     g_compute_readback_pending = false;
     const bool failed = compute_gl_stage_failed("frame readback map");
@@ -760,6 +855,44 @@ uint32_t nds_gpu3d_compute_output_texture_hires() {
     return renderer->GetHiResTexture();
 #else
     return 0u;
+#endif
+}
+
+void nds_gpu3d_set_hires_readback(bool enabled) {
+#if defined(NDS_HAVE_COMPUTE_RENDERER)
+    g_hires_readback_enabled = enabled;
+    if (!enabled) g_hires_latest = -1;
+#else
+    (void)enabled;
+#endif
+}
+
+bool nds_gpu3d_hires_readback() {
+#if defined(NDS_HAVE_COMPUTE_RENDERER)
+    return g_hires_readback_enabled;
+#else
+    return false;
+#endif
+}
+
+int nds_gpu3d_hires_latest_slot() {
+#if defined(NDS_HAVE_COMPUTE_RENDERER)
+    return g_hires_readback_enabled ? g_hires_latest : -1;
+#else
+    return -1;
+#endif
+}
+
+const uint32_t* nds_gpu3d_hires_slot(int slot, uint32_t* scale,
+                                     uint32_t* width) {
+#if defined(NDS_HAVE_COMPUTE_RENDERER)
+    if (slot < 0 || slot > 2 || g_hires_frames[slot].empty()) return nullptr;
+    if (scale) *scale = g_hires_frame_scale[slot];
+    if (width) *width = g_hires_frame_width[slot];
+    return g_hires_frames[slot].data();
+#else
+    (void)slot; (void)scale; (void)width;
+    return nullptr;
 #endif
 }
 

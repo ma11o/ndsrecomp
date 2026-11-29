@@ -69,6 +69,21 @@ bool nds_gpu3d_display_readback_latency();
 // by 63 and 31. Zero unless an accelerated renderer is active at scale > 1.
 uint32_t nds_gpu3d_compute_output_texture_hires();
 
+// CPU copy of the hi-res 3D raster for the CPU HD composite
+// (nds_gpu2d_hd_framebuffer; RODS T28, not part of upstream presentation).
+// While enabled and the internal scale is > 1, every native 3D readback also
+// packs the hi-res surface and converts it to the nds_gpu3d_line packing
+// (RGB6 in bytes 0..2, alpha5 in bits 24..28), (RenderWidth*scale) x
+// (192*scale), unscrolled. Slots are a 3-deep ring so a frame's slot stays
+// valid while the next two readbacks land. Any renderer that can produce a
+// hi-res raster (e.g. a future N-times software renderer) can fill the same
+// ring; the compositor only sees this packing.
+void nds_gpu3d_set_hires_readback(bool enabled);
+bool nds_gpu3d_hires_readback();
+int nds_gpu3d_hires_latest_slot();   // -1 when no hi-res frame exists
+const uint32_t* nds_gpu3d_hires_slot(int slot, uint32_t* scale,
+                                     uint32_t* width);
+
 struct NdsGpu3dProfile {
     uint64_t vcount215_ns;
     uint64_t vcount215_calls;

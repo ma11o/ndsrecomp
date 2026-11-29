@@ -152,6 +152,25 @@ bool nds_gpu2d_hd_frame(NdsGpu2dHdFrame* out);
 // Same snapshot without the consumption counter bump, for observers (the
 // presented-frame digest ring) that must not look like a presenter.
 bool nds_gpu2d_hd_frame_peek(NdsGpu2dHdFrame* out);
+
+// CPU HD composite (RODS T28; host-only, not DS hardware). While a scale > 1
+// is set, the general line compositor also records, for engine A lines with
+// BG0 = 3D, the 2D stack resolved with the 3D layer removed (the same
+// top/below pair NdsGpu2dHdFrame carries), plus the line's register
+// snapshot. nds_gpu2d_hd_framebuffer() then re-inserts the hi-res 3D raster
+// (nds_gpu3d_hires_slot) per output pixel with compose(), applies nds_fx_*
+// and master brightness, and returns a (256*scale) x (192*scale) ARGB image
+// of the presented frame. 2D layers stay at native density (nearest). Lines
+// without a record (other display modes, force blank, engine B) are the
+// native pixels replicated. Returns nullptr when the screen shows no
+// recorded engine-A line this frame or no hi-res raster exists; the caller
+// then presents the native framebuffer. Works on whichever screen engine A
+// is routed to, in every layout, since the frontend only swaps the texture.
+void nds_gpu2d_set_hd_cpu(int scale);
+int nds_gpu2d_hd_cpu_scale();
+const uint32_t* nds_gpu2d_hd_framebuffer(int screen, int* scale);
+// Time spent in the last nds_gpu2d_hd_framebuffer() composite, ns.
+uint64_t nds_gpu2d_hd_compose_ns();
 // Must be called by the frontend once per presented frame, before deciding
 // whether to run the adaptive compositor at all. The adaptive path is skipped
 // entirely on direct-present frames, so without this the surfaces from the
