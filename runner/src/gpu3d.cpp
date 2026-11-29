@@ -1048,10 +1048,10 @@ bool nds_gpu3d_set_runtime_internal_scale(uint8_t scale) {
     g_nds.GPU.GPU3D.RenderFrameIdentical = false;
     return true;
 #else
-    // Nothing to scale: this build has no accelerated renderer, so the only
-    // raster is the native soft one. Report success so a governor stage (or a
-    // governor-off startup pass) is not turned into a fatal error.
-    (void)scale;
+    // No accelerated renderer in this build. The scale still drives the
+    // hi-res software tiles (RODS T29), which pick it up at the next frame.
+    soft_hires_wait();
+    g_internal_scale = scale;
     return true;
 #endif
 }
