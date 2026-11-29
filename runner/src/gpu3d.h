@@ -39,6 +39,8 @@ bool nds_gpu3d_renderer_requires_compute();
 // renderer selected. use_soft_renderer() explicitly restores the fallback.
 bool nds_gpu3d_use_compute_renderer();
 bool nds_gpu3d_compute_renderer_built();
+// True while an accelerated (compute) renderer is installed (RODS T29).
+bool nds_gpu3d_renderer_accelerated();
 bool nds_gpu3d_compute_runtime_failed();
 // Host presentation handle for the accelerated renderer's integer
 // RGB6/alpha5 surface. Valid only while its OpenGL context is current.

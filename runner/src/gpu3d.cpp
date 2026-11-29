@@ -969,6 +969,10 @@ bool nds_gpu3d_renderer_requires_compute() {
            NdsGpu3dRendererPolicy::Compute;
 }
 
+bool nds_gpu3d_renderer_accelerated() {
+    return g_nds.GPU.GPU3D.IsRendererAccelerated();
+}
+
 bool nds_gpu3d_compute_renderer_built() {
 #if defined(NDS_HAVE_COMPUTE_RENDERER)
     return true;

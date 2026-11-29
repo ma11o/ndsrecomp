@@ -2047,8 +2047,16 @@ bool apply_performance_governor_stage(
         const NdsFrontendOptions& options,
         FrontendPresentation& presentation,
         uint8_t stage) {
+    // Stage 2 drops the internal scale to relieve the accelerated renderer
+    // (GPU raster + hi-res readback on the emulation thread). With the
+    // software renderer (Android) the hi-res tiles run on their own workers
+    // and dropping the scale does not shorten the emulated frame, so stage 2
+    // keeps it there (RODS T29: an Odin2 guild frame is ~12 ms of game work
+    // at 1x and 2x alike, and the drop only made the picture coarse).
     const uint8_t target_scale =
-        stage >= 2u ? 1u : options.internal_resolution;
+        stage >= 2u && nds_gpu3d_renderer_accelerated()
+            ? 1u
+            : options.internal_resolution;
     if (!nds_gpu3d_set_runtime_internal_scale(target_scale)) {
         std::fprintf(stderr,
                      "[governor] could not apply internal scale %u\n",
