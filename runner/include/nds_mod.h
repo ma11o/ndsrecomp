@@ -160,6 +160,34 @@ void nds_bgext_hide_lines(int engine, int bg, int32_t y0, int32_t y1);
 int  nds_bgext_write_cells(int engine, int bg, uint32_t x, uint32_t y,
                            uint32_t w, uint32_t h, const uint32_t* cells);
 
+// ---- Host-GPU scenery (not DS hardware, RODS T39) ---------------------------
+// A static mesh (.rscn, tools/scene_export.py in RODS) is drawn by the host GPU
+// (GL ES 3 on Android, desktop GL on Windows) into a colour + depth image with
+// the game's own matrices, and the software 3D renderer starts each frame from
+// that image instead of the plain clear colour: DS polygons (characters,
+// shadows, effects) then depth-test against the scenery exactly as against
+// polygons, and nothing of the mesh goes through GX, guest RAM or VRAM.
+// Software 3D renderer only (the compute renderer ignores it).
+//   nds_scene_load:  read a mesh file (path relative to the working folder);
+//                    returns an id >= 0, or -1. Loading the same path again
+//                    returns the same id. Uploaded to the GPU on first use.
+//   nds_scene_draw:  queue a mesh for the 3D frame the game is building (call
+//                    from a hook, emulation thread). Fixed-point 20.12 inputs
+//                    as the game keeps them: proj = 4x4 projection,
+//                    view = 4x3 camera (position matrix), model = 4x3 object
+//                    matrix, row-vector (v * M): clip = v*model*view*proj.
+//                    The queue is latched by the frame's SWAP_BUFFERS.
+//   nds_scene_stats: numbers of the last latched frame (debug).
+int  nds_scene_load(const char* path);
+void nds_scene_draw(int id, const int32_t proj[16], const int32_t view[12],
+                    const int32_t model[12]);
+typedef struct NdsSceneStats {
+    uint32_t frames, draws, triangles, scale, wbuffer;
+    uint32_t gpu_ns, wait_ns, fill_ns;  // last frame: GPU draw+readback, consumers' wait, fill
+    uint32_t ok;                        // 1 = GL ready
+} NdsSceneStats;
+void nds_scene_stats(NdsSceneStats* out);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif

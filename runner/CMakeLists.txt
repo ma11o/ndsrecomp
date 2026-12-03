@@ -553,6 +553,7 @@ nds_add_runner(nds_runner
     src/runtime_arm.cpp
     src/mod_hooks.cpp
     src/mod_bgext.cpp
+    src/host_scene.cpp
     "${MOD_HOOK_BUILTIN_REGISTRY}"
     ${MOD_REGISTRY}
     ${NDS_MOD_SOURCES}
@@ -633,7 +634,7 @@ if(ANDROID)
     if(NOT NDS_SDL_BACKEND STREQUAL "NONE")
         target_sources(nds_runner PRIVATE src/android_main.cpp)
     endif()
-    target_link_libraries(nds_runner PRIVATE log android)
+    target_link_libraries(nds_runner PRIVATE log android EGL GLESv3)
     # 16 KiB page alignment (required by newer Android devices).
     target_link_options(nds_runner PRIVATE "-Wl,-z,max-page-size=16384")
 endif()
@@ -929,7 +930,7 @@ if(CMAKE_DL_LIBS)
     target_link_libraries(nds_runner PRIVATE ${CMAKE_DL_LIBS})
 endif()
 if(WIN32)
-    target_link_libraries(nds_runner PRIVATE ws2_32)
+    target_link_libraries(nds_runner PRIVATE ws2_32 opengl32 gdi32)
     if(NDS_ENABLE_PCAP_BACKEND)
         target_link_libraries(nds_runner PRIVATE iphlpapi)
     endif()

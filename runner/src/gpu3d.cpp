@@ -1551,8 +1551,15 @@ void nds_gpu3d_vcount144() {
     ++g_gpu3d_profile.vcount144_calls;
 }
 
+// host_scene.cpp (RODS T39): latch the host scenery queued for this frame.
+void nds_scene_on_swap(int scale, bool wbuffer);
+
 void nds_gpu3d_vblank() {
-    g_nds.GPU.GPU3D.VBlank();
+    auto& gpu3d = g_nds.GPU.GPU3D;
+    if (gpu3d.FlushRequest)
+        nds_scene_on_swap(soft_hires_wanted() ? static_cast<int>(g_internal_scale) : 1,
+                          (gpu3d.FlushAttributes & 2u) != 0);
+    gpu3d.VBlank();
 }
 
 void nds_gpu3d_vcount215() {

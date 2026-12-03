@@ -26,6 +26,11 @@
 
 // runner (gpu2d.cpp): nds_mod_set_additive_3d
 extern "C" int nds_additive_poly_id;
+// runner (host_scene.cpp): host-GPU scenery laid over the clear plane (RODS T39).
+// Buffers point at the first visible pixel; scale/tileX/tileY place the area in
+// the N x frame (1, 0, 0 for the native renderer).
+extern bool (*nds_scene_fill_hook)(uint32_t* color, uint32_t* depth, uint32_t* attr,
+                                   int width, int stride, int scale, int tileX, int tileY);
 
 namespace melonDS
 {
@@ -1745,6 +1750,12 @@ void SoftRenderer::ClearBuffers(const GPU& gpu)
             }
         }
     }
+
+    // RODS T39: host-GPU scenery replaces the clear plane where it is nearer.
+    if (nds_scene_fill_hook)
+        nds_scene_fill_hook(&ColorBuffer[FirstPixelOffset], &DepthBuffer[FirstPixelOffset],
+                            &AttrBuffer[FirstPixelOffset], RenderWidth, ScanlineWidth,
+                            TileMode ? TileScale : 1, TileMode ? TileX : 0, TileMode ? TileY : 0);
 }
 
 void SoftRenderer::RenderPolygons(const GPU& gpu, bool threaded, Polygon** polygons, int npolys)
