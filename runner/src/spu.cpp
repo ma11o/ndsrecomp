@@ -4,8 +4,10 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <string>
+#include <vector>
 
 #include "savestate.h"
 #include "state.h"
@@ -314,7 +316,46 @@ std::array<int16_t, kDebugOutputFrames * 2> g_debug_output{};
 uint64_t g_debug_output_produced = 0;
 std::atomic<uint64_t> g_presentation_epoch{0};
 
+// Host audio track (RODS T40): one looping stereo s16le PCM track at the SPU
+// output rate (32768 Hz), added to the mixed output so it follows emulated
+// time (pauses, fast-forward and the debug capture see the same samples).
+// Driven from mods via nds_audio_track_* (emulation thread only).
+struct HostTrack {
+    std::string path;
+    std::vector<int16_t> pcm;  // interleaved L/R
+};
+std::vector<HostTrack> g_host_tracks;
+int g_host_cur = -1;
+size_t g_host_pos = 0;
+bool g_host_loop = true;
+int32_t g_host_gain = 0;         // current gain, Q16 (65536 = 1.0)
+int32_t g_host_target = 0;       // target gain, Q16
+int32_t g_host_step = 0;         // per-frame change while fading (>= 1)
+
+void host_track_mix(int32_t& left, int32_t& right) {
+    if (g_host_cur < 0) return;
+    if (g_host_gain != g_host_target) {
+        if (g_host_gain < g_host_target) g_host_gain = std::min(g_host_target, g_host_gain + g_host_step);
+        else g_host_gain = std::max(g_host_target, g_host_gain - g_host_step);
+    }
+    if (g_host_gain == 0 && g_host_target == 0) { g_host_cur = -1; return; }
+    const std::vector<int16_t>& pcm = g_host_tracks[static_cast<size_t>(g_host_cur)].pcm;
+    if (g_host_pos * 2 + 1 >= pcm.size()) {
+        if (!g_host_loop || pcm.size() < 2) { g_host_cur = -1; return; }
+        g_host_pos = 0;
+    }
+    left += static_cast<int32_t>((static_cast<int64_t>(pcm[g_host_pos * 2]) * g_host_gain) >> 16);
+    right += static_cast<int32_t>((static_cast<int64_t>(pcm[g_host_pos * 2 + 1]) * g_host_gain) >> 16);
+    ++g_host_pos;
+}
+
 void output_push(int16_t left, int16_t right) {
+    if (g_host_cur >= 0) {
+        int32_t l = left, r = right;
+        host_track_mix(l, r);
+        left = static_cast<int16_t>(std::clamp<int32_t>(l, -32768, 32767));
+        right = static_cast<int16_t>(std::clamp<int32_t>(r, -32768, 32767));
+    }
     const uint32_t debug_pos = static_cast<uint32_t>(
         g_debug_output_produced % kDebugOutputFrames);
     g_debug_output[debug_pos * 2] = left;
@@ -478,6 +519,45 @@ void write32(uint32_t addr, uint32_t value) {
 }
 
 } // namespace
+
+// ---- host audio track API (declared in nds_mod.h) ----
+extern "C" int nds_audio_track_load(const char* path) {
+    if (!path || !*path) return -1;
+    for (size_t i = 0; i < g_host_tracks.size(); ++i)
+        if (g_host_tracks[i].path == path) return static_cast<int>(i);
+    std::FILE* f = std::fopen(path, "rb");
+    if (!f) { std::fprintf(stderr, "[host_audio] cannot open %s\n", path); return -1; }
+    HostTrack t;
+    t.path = path;
+    int16_t buf[4096];
+    size_t n;
+    while ((n = std::fread(buf, sizeof(int16_t), 4096, f)) > 0) t.pcm.insert(t.pcm.end(), buf, buf + n);
+    std::fclose(f);
+    if (t.pcm.size() < 2) { std::fprintf(stderr, "[host_audio] empty %s\n", path); return -1; }
+    std::fprintf(stderr, "[host_audio] loaded %s (%zu frames)\n", path, t.pcm.size() / 2);
+    g_host_tracks.push_back(std::move(t));
+    return static_cast<int>(g_host_tracks.size() - 1);
+}
+
+extern "C" void nds_audio_track_play(int id, int loop, int volume, int fade_frames) {
+    if (id < 0 || static_cast<size_t>(id) >= g_host_tracks.size()) return;
+    const int32_t target = std::clamp(volume, 0, 1024) * 256;   // volume 256 = 1.0
+    g_host_cur = id;
+    g_host_pos = 0;
+    g_host_loop = loop != 0;
+    g_host_target = target;
+    g_host_gain = fade_frames > 0 ? 0 : target;
+    g_host_step = std::max<int32_t>(1, target / std::max(1, fade_frames));
+}
+
+extern "C" void nds_audio_track_stop(int fade_frames) {
+    if (g_host_cur < 0) return;
+    g_host_target = 0;
+    if (fade_frames <= 0) { g_host_gain = 0; g_host_cur = -1; return; }
+    g_host_step = std::max<int32_t>(1, g_host_gain / fade_frames);
+}
+
+extern "C" int nds_audio_track_current(void) { return g_host_cur; }
 
 void nds_spu_reset() {
     for (uint32_t i = 0; i < g_channel.size(); ++i) {

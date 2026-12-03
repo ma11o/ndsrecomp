@@ -188,6 +188,21 @@ typedef struct NdsSceneStats {
 } NdsSceneStats;
 void nds_scene_stats(NdsSceneStats* out);
 
+// Host audio track (RODS T40) -- one looping music track mixed into the SPU
+// output, e.g. a PC soundtrack in place of the game's sequence BGM.
+//   nds_audio_track_load: read raw stereo s16le PCM at 32768 Hz (path relative
+//                         to the working folder); id >= 0, or -1. Same path =
+//                         same id. Whole file is kept in host memory.
+//   nds_audio_track_play: start from the beginning; volume 256 = 1.0 (0..1024);
+//                         fade_frames = fade-in length in output frames.
+//   nds_audio_track_stop: fade out over fade_frames output frames (0 = cut).
+//   nds_audio_track_current: id playing (or fading out), -1 = none.
+// Emulation thread only (call from hooks / init).
+int  nds_audio_track_load(const char* path);
+void nds_audio_track_play(int id, int loop, int volume, int fade_frames);
+void nds_audio_track_stop(int fade_frames);
+int  nds_audio_track_current(void);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif
