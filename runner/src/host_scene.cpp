@@ -210,6 +210,8 @@ bool read_mesh(const char* path, SceneMesh& m) {
     X(GLint, GetUniformLocation, (GLuint, const GLchar*)) \
     X(void, Uniform1i, (GLint, GLint)) \
     X(void, Uniform2f, (GLint, GLfloat, GLfloat)) \
+    X(void, Uniform1f, (GLint, GLfloat)) \
+    X(void, BlendFuncSeparate, (GLenum, GLenum, GLenum, GLenum)) \
     X(void, UniformMatrix4fv, (GLint, GLsizei, GLboolean, const GLfloat*)) \
     X(void, ActiveTexture, (GLenum)) \
     X(void, GenFramebuffers, (GLsizei, GLuint*)) \
@@ -336,7 +338,7 @@ bool gl_load() {
 
 // ---- renderer state (worker) --------------------------------------------------
 GLuint g_prog = 0, g_fbo = 0, g_col = 0, g_dep = 0, g_zbuf = 0;
-GLint g_u_mvp = -1, g_u_tex = -1, g_u_size = -1, g_u_has = -1, g_u_wbuf = -1;
+GLint g_u_mvp = -1, g_u_tex = -1, g_u_size = -1, g_u_has = -1, g_u_wbuf = -1, g_u_alpha = -1;
 int g_fb_w = 0, g_fb_h = 0;
 std::vector<uint8_t> g_rb_col, g_rb_dep;
 
@@ -362,6 +364,7 @@ const char* kFs =
     "uniform vec2 uTexSize;\n"
     "uniform int uHasTex;\n"
     "uniform int uWBuf;\n"
+    "uniform float uAlpha;\n"
     "layout(location = 0) out vec4 oColor;\n"
     "layout(location = 1) out vec4 oDepth;\n"
     "void main() {\n"
@@ -376,7 +379,7 @@ const char* kFs =
     "  vec3 t6 = t5 * 2.0 + step(0.5, t5);\n"
     "  vec3 v6 = v5 * 2.0 + step(0.5, v5);\n"
     "  vec3 o6 = floor(((t6 + 1.0) * (v6 + 1.0) - 1.0) / 64.0);\n"
-    "  oColor = vec4(o6 * 4.0 / 255.0, 1.0);\n"
+    "  oColor = vec4(o6 * 4.0 / 255.0, uAlpha > 0.0 ? uAlpha : 1.0);\n"
     "  float d;\n"
     "  if (uWBuf != 0) d = 4096.0 / gl_FragCoord.w;\n"
     "  else d = ((gl_FragCoord.z * 2.0 - 1.0) * 16384.0 + 16383.0) * 512.0;\n"
@@ -426,6 +429,7 @@ bool gl_setup() {
     g_u_tex = gl.GetUniformLocation(g_prog, "uTex");
     g_u_size = gl.GetUniformLocation(g_prog, "uTexSize");
     g_u_has = gl.GetUniformLocation(g_prog, "uHasTex");
+    g_u_alpha = gl.GetUniformLocation(g_prog, "uAlpha");
     g_u_wbuf = gl.GetUniformLocation(g_prog, "uWBuf");
     return true;
 }
@@ -521,30 +525,50 @@ void render_slot(SceneSlot& s) {
     gl.Uniform1i(g_u_tex, 0);
     gl.Uniform1i(g_u_wbuf, s.wbuffer ? 1 : 0);
     gl.ActiveTexture(GL_TEXTURE0);
-    for (const SceneDraw& d : s.draws) {
-        SceneMesh* m = nullptr;
-        {
-            std::lock_guard<std::mutex> lk(g_mesh_m);
-            if (d.id >= 0 && d.id < static_cast<int>(g_meshes.size())) m = g_meshes[static_cast<size_t>(d.id)];
+    // Pass 0: opaque batches (colour + DS depth, depth write). Pass 1: batches
+    // flagged translucent (polyattr bit 31, alpha in bits 16-20, e.g. water):
+    // blended into the colour only, no depth write, the DS depth target keeps
+    // what is behind (characters depth-test against the floor under the water).
+    for (int pass = 0; pass < 2; ++pass) {
+        if (pass == 1) {
+            const GLenum only_col[2] = {GL_COLOR_ATTACHMENT0, GL_NONE};
+            gl.DrawBuffers(2, only_col);
+            gl.Enable(GL_BLEND);
+            gl.BlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE);
+            gl.DepthMask(GL_FALSE);
         }
-        if (!m) continue;
-        if (!m->uploaded) upload(*m);
-        // mvp is row-vector (v * M) stored row-major; GL reads column-major,
-        // so uMVP * v in the shader is exactly v * M.
-        gl.UniformMatrix4fv(g_u_mvp, 1, GL_FALSE, d.mvp);
-        gl.BindVertexArray(m->vao);
-        for (const SceneBatch& b : m->batches) {
-            if (b.tex < m->gl_tex.size()) {
-                gl.BindTexture(GL_TEXTURE_2D, m->gl_tex[b.tex]);
-                gl.Uniform2f(g_u_size, static_cast<float>(m->texs[b.tex].w), static_cast<float>(m->texs[b.tex].h));
-                gl.Uniform1i(g_u_has, 1);
-            } else {
-                gl.Uniform1i(g_u_has, 0);
+        for (const SceneDraw& d : s.draws) {
+            SceneMesh* m = nullptr;
+            {
+                std::lock_guard<std::mutex> lk(g_mesh_m);
+                if (d.id >= 0 && d.id < static_cast<int>(g_meshes.size())) m = g_meshes[static_cast<size_t>(d.id)];
             }
-            gl.DrawElements(GL_TRIANGLES, static_cast<GLsizei>(b.count), GL_UNSIGNED_INT,
-                            reinterpret_cast<void*>(static_cast<uintptr_t>(b.first) * 4));
+            if (!m) continue;
+            if (!m->uploaded) upload(*m);
+            // mvp is row-vector (v * M) stored row-major; GL reads column-major,
+            // so uMVP * v in the shader is exactly v * M.
+            gl.UniformMatrix4fv(g_u_mvp, 1, GL_FALSE, d.mvp);
+            gl.BindVertexArray(m->vao);
+            for (const SceneBatch& b : m->batches) {
+                const bool blend = (b.polyattr & 0x80000000u) != 0;
+                if (blend != (pass == 1)) continue;
+                gl.Uniform1f(g_u_alpha, blend ? static_cast<float>((b.polyattr >> 16) & 31u) / 31.0f : 0.0f);
+                if (b.tex < m->gl_tex.size()) {
+                    gl.BindTexture(GL_TEXTURE_2D, m->gl_tex[b.tex]);
+                    gl.Uniform2f(g_u_size, static_cast<float>(m->texs[b.tex].w), static_cast<float>(m->texs[b.tex].h));
+                    gl.Uniform1i(g_u_has, 1);
+                } else {
+                    gl.Uniform1i(g_u_has, 0);
+                }
+                gl.DrawElements(GL_TRIANGLES, static_cast<GLsizei>(b.count), GL_UNSIGNED_INT,
+                                reinterpret_cast<void*>(static_cast<uintptr_t>(b.first) * 4));
+            }
         }
     }
+    const GLenum both[2] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1};
+    gl.DrawBuffers(2, both);
+    gl.Disable(GL_BLEND);
+    gl.DepthMask(GL_TRUE);
     gl.BindVertexArray(0);
     gl.PixelStorei(GL_PACK_ALIGNMENT, 1);
     gl.ReadBuffer(GL_COLOR_ATTACHMENT0);
