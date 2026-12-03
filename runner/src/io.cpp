@@ -7,6 +7,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <vector>
@@ -1677,11 +1678,35 @@ int active() { return (g_nds_active == NDS_ARM9) ? 0 : 1; }
 
 // The AUXSPI backup-chip protocol itself lives in cart_backup.cpp so it can be
 // pinned by cart_backup_test; this only adds the write-through to disk.
+// Flushing on every completed transfer rewrote the whole save file (temp file +
+// rename) once per EEPROM page program. A save of a few KB is ~100+ programs,
+// and on Android shared storage each rewrite blocks the emulation thread long
+// enough that RODS ran at 0.3 fps for minutes after "continue" (RODS T36).
+// Instead, arm a countdown in emulated frames and flush once when the game has
+// been quiet for that long (counted at VBlank). Exit paths still flush.
+// NDS_SAVE_FLUSH_FRAMES=0 restores the per-transfer flush.
+static int g_cart_flush_delay = -1;
+static int g_cart_flush_countdown = 0;
+static int cart_flush_delay() {
+    if (g_cart_flush_delay < 0) {
+        const char* s = std::getenv("NDS_SAVE_FLUSH_FRAMES");
+        g_cart_flush_delay = s ? std::atoi(s) : 30;
+        if (g_cart_flush_delay < 0) g_cart_flush_delay = 0;
+    }
+    return g_cart_flush_delay;
+}
+static void cart_flush_vblank_tick() {
+    if (g_cart_flush_countdown > 0 && --g_cart_flush_countdown == 0)
+        nds_io_flush_cartridge_save();
+}
+
 uint8_t cart_sram_spi_write(uint8_t val, uint32_t pos, bool last) {
     const uint8_t result =
         nds_cart_backup_spi_write(g_cart_backup, val, pos, last);
-    if (last && g_cart_backup.dirty && !g_cart_save_path.empty())
-        nds_io_flush_cartridge_save();
+    if (last && g_cart_backup.dirty && !g_cart_save_path.empty()) {
+        if (cart_flush_delay() == 0) nds_io_flush_cartridge_save();
+        else g_cart_flush_countdown = cart_flush_delay();
+    }
     return result;
 }
 
@@ -3125,6 +3150,7 @@ void nds_tick_display(unsigned long long cyc) {
             g_in_vblank = false;
         } else if (g_vcount == 192u) {
             g_in_vblank = true;
+            cart_flush_vblank_tick();
             if (g_dispstat[0] & 0x0008u) {
                 ++g_counts.vblank9;
                 nds_raise_irq(0, 0x00000001u);
